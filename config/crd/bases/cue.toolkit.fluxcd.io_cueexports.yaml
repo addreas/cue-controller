@@ -3,11 +3,15 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.16.3
+    controller-gen.kubebuilder.io/version: v0.21.0
   name: cueexports.cue.toolkit.fluxcd.io
 spec:
   group: cue.toolkit.fluxcd.io
   names:
+    categories:
+    - all
+    - fluxcd
+    - fluxcd-appliers
     kind: CueExport
     listKind: CueExportList
     plural: cueexports
@@ -26,10 +30,10 @@ spec:
     - jsonPath: .status.conditions[?(@.type=="Ready")].message
       name: Status
       type: string
-    name: v1beta2
+    name: v1
     schema:
       openAPIV3Schema:
-        description: CueExport is the Schema for the cue controller API.
+        description: CueExport is the Schema for the cue exports API.
         properties:
           apiVersion:
             description: |-
@@ -49,8 +53,9 @@ spec:
           metadata:
             type: object
           spec:
-            description: CueExportSpec defines the configuration to calculate the
-              desired state from a Source using Kustomize.
+            description: |-
+              CueExportSpec defines the configuration to calculate the desired state
+              from a Source using CUE.
             properties:
               commonMetadata:
                 description: |-
@@ -72,7 +77,7 @@ spec:
               deletionPolicy:
                 description: |-
                   DeletionPolicy can be used to control garbage collection when this
-                  Kustomization is deleted. Valid values are ('MirrorPrune', 'Delete',
+                  CueExport is deleted. Valid values are ('MirrorPrune', 'Delete',
                   'WaitForTermination', 'Orphan'). 'MirrorPrune' mirrors the Prune field
                   (orphan if false, delete if true). Defaults to 'MirrorPrune'.
                 enum:
@@ -83,20 +88,21 @@ spec:
                 type: string
               dependsOn:
                 description: |-
-                  DependsOn may contain a meta.NamespacedObjectReference slice
+                  DependsOn may contain a DependencyReference slice
                   with references to CueExport resources that must be ready before this
                   CueExport can be reconciled.
                 items:
-                  description: DependencyReference defines a Kustomization dependency
-                    on another Kustomization resource.
+                  description: |-
+                    DependencyReference contains enough information to locate the referenced Kubernetes resource object
+                    and optional CEL expression to assess its readiness.
                   properties:
                     name:
                       description: Name of the referent.
                       type: string
                     namespace:
                       description: |-
-                        Namespace of the referent, defaults to the namespace of the Kustomization
-                        resource object that contains the reference.
+                        Namespace of the referent, defaults to the namespace of the resource
+                        object that contains the reference.
                       type: string
                     readyExpr:
                       description: |-
@@ -124,10 +130,10 @@ spec:
               gates:
                 description: |-
                   A list of CUE expressions that must be true for the CUE instance to be
-                  reconciled
+                  reconciled.
                 items:
                   description: GateExpr defines a CUE expression that must be true
-                    for the CUE instance to be reconciled
+                    for the CUE instance to be reconciled.
                   properties:
                     expr:
                       description: The CUE expression to evaluate.
@@ -173,7 +179,6 @@ spec:
                   required:
                   - apiVersion
                   - current
-                  - kind
                   type: object
                 type: array
               healthChecks:
@@ -202,6 +207,73 @@ spec:
                   - name
                   type: object
                 type: array
+              ignore:
+                description: |-
+                  Ignore is a list of rules for specifying which changes to ignore
+                  during drift detection. These rules are applied to the resources managed
+                  by the CueExport and are used to exclude specific JSON pointer paths
+                  from the drift detection and apply process.
+                items:
+                  description: |-
+                    IgnoreRule defines a rule to selectively disregard specific changes during
+                    the drift detection process.
+                  properties:
+                    paths:
+                      description: |-
+                        Paths is a list of JSON Pointer (RFC 6901) paths to be excluded from
+                        consideration in a Kubernetes object.
+                      items:
+                        type: string
+                      type: array
+                    target:
+                      description: |-
+                        Target is a selector for specifying Kubernetes objects to which this
+                        rule applies.
+                        If Target is not set, the Paths will be ignored for all Kubernetes
+                        objects within the manifest of the CueExport.
+                      properties:
+                        annotationSelector:
+                          description: |-
+                            AnnotationSelector is a string that follows the label selection expression
+                            https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#api
+                            It matches with the resource annotations.
+                          type: string
+                        group:
+                          description: |-
+                            Group is the API group to select resources from.
+                            Together with Version and Kind it is capable of unambiguously identifying and/or selecting resources.
+                            https://github.com/kubernetes/community/blob/master/contributors/design-proposals/api-machinery/api-group.md
+                          type: string
+                        kind:
+                          description: |-
+                            Kind of the API Group to select resources from.
+                            Together with Group and Version it is capable of unambiguously
+                            identifying and/or selecting resources.
+                            https://github.com/kubernetes/community/blob/master/contributors/design-proposals/api-machinery/api-group.md
+                          type: string
+                        labelSelector:
+                          description: |-
+                            LabelSelector is a string that follows the label selection expression
+                            https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#api
+                            It matches with the resource labels.
+                          type: string
+                        name:
+                          description: Name to match resources with.
+                          type: string
+                        namespace:
+                          description: Namespace to select resources from.
+                          type: string
+                        version:
+                          description: |-
+                            Version of the API Group to select resources from.
+                            Together with Group and Kind it is capable of unambiguously identifying and/or selecting resources.
+                            https://github.com/kubernetes/community/blob/master/contributors/design-proposals/api-machinery/api-group.md
+                          type: string
+                      type: object
+                  required:
+                  - paths
+                  type: object
+                type: array
               interval:
                 description: |-
                   The interval at which to reconcile the CueExport.
@@ -216,8 +288,7 @@ spec:
                   forces the controller to act on behalf of that Service Account at the
                   target cluster.
                   If the --default-service-account flag is set, its value will be used as
-                  a controller level fallback for when CueExportSpec.ServiceAccountName
-                  is empty.
+                  the default for CueExportSpec.ServiceAccountName when it is empty.
                 properties:
                   configMapRef:
                     description: |-
@@ -239,15 +310,15 @@ spec:
                       - `ca.crt`: the optional PEM-encoded CA certificate for the
                          Kubernetes API server. If not set, the controller will use the
                          CA certificate from the cluster resource.
-                      - `audiences`: the optional audiences as a list of
-                         line-break-separated strings for the Kubernetes ServiceAccount
-                         token. Defaults to the `address` for the `generic` provider, or
-                         to specific values for the other providers depending on the
-                         provider.
                       -  `serviceAccountName`: the optional name of the Kubernetes
                          ServiceAccount in the same namespace that should be used
                          for authentication. If not specified, the controller
                          ServiceAccount will be used.
+                      - `audiences`: the optional audiences as a list of string separated by
+                         commas and/or whitespaces/newlines for the Kubernetes ServiceAccount
+                         token. Defaults to the `address` for the `generic` provider, or
+                         to specific values for the other providers depending on the
+                         provider.
 
                       Mutually exclusive with SecretRef.
                     properties:
@@ -282,10 +353,7 @@ spec:
                 x-kubernetes-validations:
                 - message: exactly one of spec.kubeConfig.configMapRef or spec.kubeConfig.secretRef
                     must be specified
-                  rule: has(self.configMapRef) || has(self.secretRef)
-                - message: exactly one of spec.kubeConfig.configMapRef or spec.kubeConfig.secretRef
-                    must be specified
-                  rule: '!has(self.configMapRef) || !has(self.secretRef)'
+                  rule: has(self.configMapRef) != has(self.secretRef)
               package:
                 description: |-
                   The CUE package to use for the CUE instance. This is useful when applying
@@ -326,13 +394,15 @@ spec:
                     - OCIRepository
                     - GitRepository
                     - Bucket
+                    - ExternalArtifact
                     type: string
                   name:
                     description: Name of the referent.
                     type: string
                   namespace:
-                    description: Namespace of the referent, defaults to the namespace
-                      of the Kubernetes resource object that contains the reference.
+                    description: |-
+                      Namespace of the referent, defaults to the namespace of the Kubernetes
+                      resource object that contains the reference.
                     type: string
                 required:
                 - kind
@@ -347,7 +417,7 @@ spec:
                 description: Tags that will be injected into the CUE instance.
                 items:
                   description: Tag is a tag variable with a required name and optional
-                    value
+                    value.
                   properties:
                     name:
                       type: string
@@ -361,7 +431,9 @@ spec:
                           description: Selects a key of a ConfigMap.
                           properties:
                             key:
-                              description: The key to select.
+                              description: |-
+                                The key to select from the ConfigMap's Data field.
+                                Keys in the BinaryData field are not currently propagated to container env vars.
                               type: string
                             name:
                               default: ""
@@ -381,7 +453,8 @@ spec:
                           type: object
                           x-kubernetes-map-type: atomic
                         secretKeyRef:
-                          description: Selects a key of a secret in the pod's namespace
+                          description: Selects a key of a secret in the cue export's
+                            namespace.
                           properties:
                             key:
                               description: The key of the secret to select from.  Must
@@ -417,8 +490,8 @@ spec:
                 type: string
               wait:
                 description: |-
-                  Wait instructs the controller to check the health of all the reconciled resources.
-                  When enabled, the HealthChecks are ignored. Defaults to false.
+                  Wait instructs the controller to check the health of all the reconciled
+                  resources. When enabled, the HealthChecks are ignored. Defaults to false.
                 type: boolean
             required:
             - interval
@@ -538,8 +611,9 @@ spec:
                   type: object
                 type: array
               inventory:
-                description: Inventory contains the list of Kubernetes resource object
-                  references that have been successfully applied.
+                description: |-
+                  Inventory contains the list of Kubernetes resource object references that
+                  have been successfully applied.
                 properties:
                   entries:
                     description: Entries of Kubernetes resource object references.

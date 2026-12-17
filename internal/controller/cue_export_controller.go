@@ -69,12 +69,13 @@ import (
 	"github.com/fluxcd/pkg/runtime/statusreaders"
 	fluxbroker "github.com/fluxcd/pkg/spiffe/brokerapi"
 	"github.com/fluxcd/pkg/ssa"
+	"github.com/fluxcd/pkg/ssa/jsondiff"
 	"github.com/fluxcd/pkg/ssa/normalize"
 	ssautil "github.com/fluxcd/pkg/ssa/utils"
 	"github.com/fluxcd/pkg/tar"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 
-	cuev1 "github.com/addreas/cue-controller/api/v1beta2"
+	cuev1 "github.com/addreas/cue-controller/api/v1"
 	"github.com/addreas/cue-controller/internal/inventory"
 )
 
@@ -396,13 +397,13 @@ func (r *CueReconciler) reconcile(
 
 	moduleRootPath, err := securejoin.SecureJoin(tmpDir, obj.Spec.Root)
 	if err != nil {
-		conditions.MarkFalse(obj, meta.ReadyCondition, cuev1.ArtifactFailedReason, "%s", err.Error())
+		conditions.MarkFalse(obj, meta.ReadyCondition, meta.ArtifactFailedReason, "%s", err.Error())
 		return err
 	}
 
 	if _, err := os.Stat(moduleRootPath); err != nil {
 		err = fmt.Errorf("root path not found: %w", err)
-		conditions.MarkFalse(obj, meta.ReadyCondition, cuev1.ArtifactFailedReason, "%s", err.Error())
+		conditions.MarkFalse(obj, meta.ReadyCondition, meta.ArtifactFailedReason, "%s", err.Error())
 	}
 
 	// check build path exists
@@ -1035,6 +1036,27 @@ func (r *CueReconciler) apply(ctx context.Context,
 			r.EventRecorder.Eventf(obj, src, corev1.EventTypeWarning, "OwnershipConflict", cuev1.ActionApply.String(),
 				"Resources are also managed by other CueExports, fields may be overwritten. See controller logs for details.")
 		})
+	}
+
+	if len(obj.Spec.Ignore) > 0 {
+		ignoreRules := make([]jsondiff.IgnoreRule, len(obj.Spec.Ignore))
+		for i, rule := range obj.Spec.Ignore {
+			ignoreRules[i] = jsondiff.IgnoreRule{
+				Paths: rule.Paths,
+			}
+			if rule.Target != nil {
+				ignoreRules[i].Selector = &jsondiff.Selector{
+					Group:              rule.Target.Group,
+					Version:            rule.Target.Version,
+					Kind:               rule.Target.Kind,
+					Name:               rule.Target.Name,
+					Namespace:          rule.Target.Namespace,
+					AnnotationSelector: rule.Target.AnnotationSelector,
+					LabelSelector:      rule.Target.LabelSelector,
+				}
+			}
+		}
+		applyOpts.DriftIgnoreRules = ignoreRules
 	}
 
 	fieldManagers := []ssa.FieldManager{

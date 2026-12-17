@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package v1beta2
+package v1
 
 // Action describes an observable stage of the reconcile loop, from resolving
 // the source and dependencies through applying, pruning and finalizing the
@@ -39,6 +39,9 @@ const (
 	// enforcing cross-namespace and ExternalArtifact access controls before
 	// the artifact is fetched.
 	ActionResolveSource Action = "ResolveSource"
+
+	// ActionDecrypt decrypts SOPS-encrypted secrets inline before apply.
+	ActionDecrypt Action = "Decrypt"
 
 	// ActionApply reconciles the built manifests onto the cluster using
 	// server-side apply, correcting any detected drift.
