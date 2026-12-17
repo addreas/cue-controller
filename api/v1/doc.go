@@ -1,5 +1,5 @@
 /*
-Copyright 2021 The Flux authors
+Copyright 2023 The Flux authors
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -14,7 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package v1beta2 contains API Schema definitions for the kustomize.toolkit.fluxcd.io v1beta2 API group.
+// Package v1 contains API Schema definitions for the cue.toolkit.fluxcd.io
+// v1 API group.
 // +kubebuilder:object:generate=true
 // +groupName=cue.toolkit.fluxcd.io
-package v1beta2
+package v1

@@ -1,5 +1,5 @@
 /*
-Copyright 2021 The Flux authors
+Copyright 2023 The Flux authors
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -14,14 +14,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package v1beta2
+package v1
 
 import (
 	"time"
 
 	"github.com/fluxcd/pkg/apis/kustomize"
 	"github.com/fluxcd/pkg/apis/meta"
-	v1 "k8s.io/api/core/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -41,7 +41,8 @@ const (
 	DeletionPolicyOrphan             = "Orphan"
 )
 
-// CueExportSpec defines the configuration to calculate the desired state from a Source using Kustomize.
+// CueExportSpec defines the configuration to calculate the desired state
+// from a Source using CUE.
 type CueExportSpec struct {
 	// CommonMetadata specifies the common labels and annotations that are
 	// applied to all resources. Any existing label or annotation will be
@@ -49,7 +50,7 @@ type CueExportSpec struct {
 	// +optional
 	CommonMetadata *CommonMetadata `json:"commonMetadata,omitempty"`
 
-	// DependsOn may contain a meta.NamespacedObjectReference slice
+	// DependsOn may contain a DependencyReference slice
 	// with references to CueExport resources that must be ready before this
 	// CueExport can be reconciled.
 	// +optional
@@ -76,8 +77,7 @@ type CueExportSpec struct {
 	// forces the controller to act on behalf of that Service Account at the
 	// target cluster.
 	// If the --default-service-account flag is set, its value will be used as
-	// a controller level fallback for when CueExportSpec.ServiceAccountName
-	// is empty.
+	// the default for CueExportSpec.ServiceAccountName when it is empty.
 	// +optional
 	KubeConfig *meta.KubeConfigReference `json:"kubeConfig,omitempty"`
 
@@ -98,12 +98,12 @@ type CueExportSpec struct {
 	// +optional
 	Tags []Tag `json:"tags,omitempty"`
 
-	//The CUE expression(s) to execute.
+	// The CUE expression(s) to execute.
 	// +optional
 	Exprs []string `json:"expressions,omitempty"`
 
 	// A list of CUE expressions that must be true for the CUE instance to be
-	// reconciled
+	// reconciled.
 	// +optional
 	Gates []GateExpr `json:"gates,omitempty"`
 
@@ -112,7 +112,7 @@ type CueExportSpec struct {
 	Prune bool `json:"prune"`
 
 	// DeletionPolicy can be used to control garbage collection when this
-	// Kustomization is deleted. Valid values are ('MirrorPrune', 'Delete',
+	// CueExport is deleted. Valid values are ('MirrorPrune', 'Delete',
 	// 'WaitForTermination', 'Orphan'). 'MirrorPrune' mirrors the Prune field
 	// (orphan if false, delete if true). Defaults to 'MirrorPrune'.
 	// +kubebuilder:validation:Enum=MirrorPrune;Delete;WaitForTermination;Orphan
@@ -150,8 +150,8 @@ type CueExportSpec struct {
 	// +optional
 	Force bool `json:"force,omitempty"`
 
-	// Wait instructs the controller to check the health of all the reconciled resources.
-	// When enabled, the HealthChecks are ignored. Defaults to false.
+	// Wait instructs the controller to check the health of all the reconciled
+	// resources. When enabled, the HealthChecks are ignored. Defaults to false.
 	// +optional
 	Wait bool `json:"wait,omitempty"`
 
@@ -160,6 +160,13 @@ type CueExportSpec struct {
 	// The expressions are evaluated only when Wait or HealthChecks are specified.
 	// +optional
 	HealthCheckExprs []kustomize.CustomHealthCheck `json:"healthCheckExprs,omitempty"`
+
+	// Ignore is a list of rules for specifying which changes to ignore
+	// during drift detection. These rules are applied to the resources managed
+	// by the CueExport and are used to exclude specific JSON pointer paths
+	// from the drift detection and apply process.
+	// +optional
+	Ignore []IgnoreRule `json:"ignore,omitempty"`
 }
 
 // CommonMetadata defines the common labels and annotations.
@@ -173,7 +180,23 @@ type CommonMetadata struct {
 	Labels map[string]string `json:"labels,omitempty"`
 }
 
-// GateExpr defines a CUE expression that must be true for the CUE instance to be reconciled
+// IgnoreRule defines a rule to selectively disregard specific changes during
+// the drift detection process.
+type IgnoreRule struct {
+	// Paths is a list of JSON Pointer (RFC 6901) paths to be excluded from
+	// consideration in a Kubernetes object.
+	// +required
+	Paths []string `json:"paths"`
+
+	// Target is a selector for specifying Kubernetes objects to which this
+	// rule applies.
+	// If Target is not set, the Paths will be ignored for all Kubernetes
+	// objects within the manifest of the CueExport.
+	// +optional
+	Target *kustomize.Selector `json:"target,omitempty"`
+}
+
+// GateExpr defines a CUE expression that must be true for the CUE instance to be reconciled.
 type GateExpr struct {
 	// The CUE expression to evaluate.
 	// +required
@@ -184,7 +207,7 @@ type GateExpr struct {
 	Name string `json:"name"`
 }
 
-// Tag is a tag variable with a required name and optional value
+// Tag is a tag variable with a required name and optional value.
 type Tag struct {
 	// +required
 	Name string `json:"name"`
@@ -197,14 +220,15 @@ type Tag struct {
 	ValueFrom *TagSource `json:"valueFrom,omitempty"`
 }
 
-// TagSource represents a source for the value of an EnvVar.
+// TagSource represents a source for the value of a tag variable.
 type TagSource struct {
 	// Selects a key of a ConfigMap.
 	// +optional
-	ConfigMapKeyRef *v1.ConfigMapKeySelector `json:"configMapKeyRef,omitempty"`
-	// Selects a key of a secret in the pod's namespace
+	ConfigMapKeyRef *corev1.ConfigMapKeySelector `json:"configMapKeyRef,omitempty"`
+
+	// Selects a key of a secret in the cue export's namespace.
 	// +optional
-	SecretKeyRef *v1.SecretKeySelector `json:"secretKeyRef,omitempty"`
+	SecretKeyRef *corev1.SecretKeySelector `json:"secretKeyRef,omitempty"`
 }
 
 // CueExportStatus defines the observed state of a CueExport.
@@ -235,7 +259,8 @@ type CueExportStatus struct {
 	// +optional
 	LastAttemptedRevision string `json:"lastAttemptedRevision,omitempty"`
 
-	// Inventory contains the list of Kubernetes resource object references that have been successfully applied.
+	// Inventory contains the list of Kubernetes resource object references that
+	// have been successfully applied.
 	// +optional
 	Inventory *ResourceInventory `json:"inventory,omitempty"`
 
@@ -279,14 +304,14 @@ func (in CueExport) GetDeletionPolicy() string {
 	return in.Spec.DeletionPolicy
 }
 
-// GetDependsOn returns the dependencies as a list of meta.NamespacedObjectReference.
+// GetDependsOn returns the dependencies as a list of meta.DependencyReference.
 //
-// This function makes the Kustomization type conformant with the meta.ObjectWithDependencies interface
+// This function makes the CueExport type conformant with the meta.ObjectWithDependencies interface
 // and allows the controller-runtime to index CueExports by their dependencies.
-func (in CueExport) GetDependsOn() []meta.NamespacedObjectReference {
-	deps := make([]meta.NamespacedObjectReference, len(in.Spec.DependsOn))
+func (in CueExport) GetDependsOn() []meta.DependencyReference {
+	deps := make([]meta.DependencyReference, len(in.Spec.DependsOn))
 	for i := range in.Spec.DependsOn {
-		deps[i] = meta.NamespacedObjectReference{
+		deps[i] = meta.DependencyReference{
 			Name:      in.Spec.DependsOn[i].Name,
 			Namespace: in.Spec.DependsOn[i].Namespace,
 		}
@@ -307,13 +332,13 @@ func (in *CueExport) SetConditions(conditions []metav1.Condition) {
 // +genclient
 // +kubebuilder:storageversion
 // +kubebuilder:object:root=true
-// +kubebuilder:resource:shortName=ce
+// +kubebuilder:resource:shortName=ce,categories=all;fluxcd;fluxcd-appliers
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp",description=""
 // +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type==\"Ready\")].status",description=""
 // +kubebuilder:printcolumn:name="Status",type="string",JSONPath=".status.conditions[?(@.type==\"Ready\")].message",description=""
 
-// CueExport is the Schema for the cue controller API.
+// CueExport is the Schema for the cue exports API.
 type CueExport struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
@@ -325,13 +350,9 @@ type CueExport struct {
 
 // +kubebuilder:object:root=true
 
-// CueExportList contains a list of CueExports.
+// CueExportList contains a list of cue exports.
 type CueExportList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []CueExport `json:"items"`
-}
-
-func init() {
-	SchemeBuilder.Register(&CueExport{}, &CueExportList{})
 }

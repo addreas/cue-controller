@@ -55,6 +55,27 @@ const (
 	// immediate processing of the new revision. This can help avoid getting
 	// stuck on failing deployments when fixes are available.
 	CancelHealthCheckOnNewRevision = "CancelHealthCheckOnNewRevision"
+
+	// MigrateAPIVersion controls whether the controller migrates the API
+	// version referenced by the managed fields entries of in-cluster objects
+	// to the API version of the applied objects when they differ.
+	//
+	// This works around a server-side apply dry-run failure that can occur
+	// after a CRD upgrade introduces a new optional field with a default
+	// value in a newer API version: the managed fields entry owned by the
+	// controller still references the old API version, and the API server
+	// reports the defaulted field as "field not declared in schema" when
+	// validating managed fields against the old version's schema.
+	MigrateAPIVersion = "MigrateAPIVersion"
+
+	// DisableCommitStatusEvent controls whether the controller emits the
+	// reconciliation success event that is used by notification-controller
+	// to update the Git commit status.
+	//
+	// This may be useful when the number of managed Kustomizations is large,
+	// as the event is emitted on every successful reconciliation and could
+	// flood the notification system.
+	DisableCommitStatusEvent = "DisableCommitStatusEvent"
 )
 
 var features = map[string]bool{
@@ -68,8 +89,8 @@ var features = map[string]bool{
 	// opt-in from v1.1
 	DisableFailFastBehavior: false,
 	// StrictPostBuildSubstitutions
-	// opt-in from v1.3
-	StrictPostBuildSubstitutions: false,
+	// opt-out from v1.9
+	StrictPostBuildSubstitutions: true,
 	// GroupChangeLog
 	// opt-in from v1.5
 	GroupChangeLog: false,
@@ -88,16 +109,23 @@ var features = map[string]bool{
 	// DirectSourceFetch
 	// opt-in from v1.8
 	controller.FeatureGateDirectSourceFetch: false,
+	// MigrateAPIVersion
+	// opt-in from v1.8.4
+	MigrateAPIVersion: false,
+	// DisableCommitStatusEvent
+	// opt-in from v1.9.6
+	DisableCommitStatusEvent: false,
 }
 
-func init() {
-	auth.SetFeatureGates(features)
+var retiredFeatures = map[string]string{
+	// Retired in Flux 2.10.
+	auth.FeatureGateObjectLevelWorkloadIdentity: auth.FeatureGateObjectLevelWorkloadIdentityRetirementReason,
 }
 
 // FeatureGates contains a list of all supported feature gates and
 // their default values.
-func FeatureGates() map[string]bool {
-	return features
+func FeatureGates() (map[string]bool, map[string]string) {
+	return features, retiredFeatures
 }
 
 // Enabled verifies whether the feature is enabled or not.

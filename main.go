@@ -17,17 +17,19 @@ limitations under the License.
 package main
 
 import (
+	"context"
+	"crypto/tls"
 	"fmt"
 	"os"
 	"time"
 
 	flag "github.com/spf13/pflag"
+	"github.com/spiffe/go-spiffe/v2/workloadapi"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	_ "k8s.io/client-go/plugin/pkg/client/auth/azure"
 	_ "k8s.io/client-go/plugin/pkg/client/auth/gcp"
-	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -50,10 +52,12 @@ import (
 	"github.com/fluxcd/pkg/runtime/metrics"
 	"github.com/fluxcd/pkg/runtime/pprof"
 	"github.com/fluxcd/pkg/runtime/probes"
+	fluxspiffe "github.com/fluxcd/pkg/spiffe"
+	fluxbroker "github.com/fluxcd/pkg/spiffe/brokerapi"
 	ssautils "github.com/fluxcd/pkg/ssa/utils"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 
-	cuev1 "github.com/addreas/cue-controller/api/v1beta2"
+	cuev1 "github.com/addreas/cue-controller/api/v1"
 	"github.com/addreas/cue-controller/internal/controller"
 	"github.com/addreas/cue-controller/internal/features"
 	// +kubebuilder:scaffold:imports
@@ -100,10 +104,16 @@ func main() {
 		defaultDecryptionServiceAccount string
 		defaultKubeConfigServiceAccount string
 		sopsAgeSecret                   string
+		sopsVaultConfigMap              string
 		featureGates                    feathelper.FeatureGates
 		disallowedFieldManagers         []string
+		overrideManagersBeforeDryRun    []string
 		tokenCacheOptions               pkgcache.TokenFlags
 		customApplyStageKinds           string
+		authorizedArtifactServers       []string
+		authorizedEventServers          []string
+		spiffeBrokerEndpoint            string
+		spiffeBrokerIDs                 []string
 	)
 
 	flag.StringVar(&metricsAddr, "metrics-addr", ":8080", "The address the metric endpoint binds to.")
@@ -119,9 +129,20 @@ func main() {
 	flag.StringVar(&defaultDecryptionServiceAccount, auth.ControllerFlagDefaultDecryptionServiceAccount, "", "Default service account used for decryption.")
 	flag.StringVar(&defaultKubeConfigServiceAccount, auth.ControllerFlagDefaultKubeConfigServiceAccount, "", "Default service account used for kubeconfig.")
 	flag.StringVar(&sopsAgeSecret, "sops-age-secret", "", "The name of a Kubernetes secret in the RUNTIME_NAMESPACE containing a SOPS age decryption key for fallback usage.")
+	flag.StringVar(&sopsVaultConfigMap, "sops-vault-configmap", "", "The name of a ConfigMap in the RUNTIME_NAMESPACE configuring the OpenBao/Vault instances (address and login path) trusted for SOPS decryption. It acts as an allowlist of trusted Vault servers. When empty, SOPS decryption via Vault ServiceAccount-token authentication is disabled.")
 	flag.StringArrayVar(&disallowedFieldManagers, "override-manager", []string{}, "Field manager disallowed to perform changes on managed resources.")
+	flag.StringArrayVar(&overrideManagersBeforeDryRun, "override-manager-before-dry-run", []string{},
+		"Field manager taken over before the server-side apply dry-run. Use only to recover objects that fail the dry-run due to stale managers.")
 	flag.StringVar(&customApplyStageKinds, "custom-apply-stage-kinds", "", "A comma-separated list of GroupKind (e.g., 'rbac.authorization.k8s.io/Role,some.group.io/SomeResource') "+
 		"resources to be applied in a custom stage during server-side apply running after CRDs and before all namespaced resources not in this list.")
+	flag.StringArrayVar(&authorizedArtifactServers, fluxspiffe.ControllerFlagAuthorizedArtifactServerSPIFFEID, nil,
+		"SPIFFE ID of an artifact server authorized to serve artifacts. Can be repeated.")
+	flag.StringArrayVar(&authorizedEventServers, fluxspiffe.ControllerFlagAuthorizedEventServerSPIFFEID, nil,
+		"SPIFFE ID of an event server authorized to receive events. Can be repeated.")
+	flag.StringVar(&spiffeBrokerEndpoint, fluxspiffe.ControllerFlagSPIFFEBrokerEndpoint, "",
+		"The gRPC URL of the SPIFFE Broker endpoint.")
+	flag.StringArrayVar(&spiffeBrokerIDs, fluxspiffe.ControllerFlagSPIFFEBrokerID, nil,
+		"SPIFFE ID of the SPIFFE Broker endpoint. Can be repeated.")
 
 	clientOptions.BindFlags(flag.CommandLine)
 	logOptions.BindFlags(flag.CommandLine)
@@ -145,27 +166,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	switch enabled, err := features.Enabled(auth.FeatureGateObjectLevelWorkloadIdentity); {
-	case err != nil:
-		setupLog.Error(err, "unable to check feature gate "+auth.FeatureGateObjectLevelWorkloadIdentity)
-		os.Exit(1)
-	case enabled:
-		auth.EnableObjectLevelWorkloadIdentity()
-	}
-
-	// NOTE: defaultServiceAccount is used for regular impersonation, not workload identity lockdown
-
-	if defaultDecryptionServiceAccount != "" {
-		auth.SetDefaultDecryptionServiceAccount(defaultDecryptionServiceAccount)
-	}
-	if defaultKubeConfigServiceAccount != "" {
-		auth.SetDefaultKubeConfigServiceAccount(defaultKubeConfigServiceAccount)
-	}
-
-	if auth.InconsistentObjectLevelConfiguration() {
-		setupLog.Error(auth.ErrInconsistentObjectLevelConfiguration, "invalid configuration")
-		os.Exit(1)
-	}
+	// NOTE: defaultServiceAccount is used for k8s auth lockdown, not workload identity lockdown
 
 	if err := intervalJitterOptions.SetGlobalJitter(nil); err != nil {
 		setupLog.Error(err, "unable to set global jitter")
@@ -231,7 +232,7 @@ func main() {
 		},
 		Controller: ctrlcfg.Controller{
 			MaxConcurrentReconciles: concurrent,
-			RecoverPanic:            ptr.To(true),
+			RecoverPanic:            new(true),
 		},
 	}
 
@@ -249,8 +250,61 @@ func main() {
 
 	probes.SetupChecks(mgr, setupLog)
 
-	var eventRecorder *events.Recorder
-	if eventRecorder, err = events.NewRecorder(mgr, ctrl.Log, eventsAddr, controllerName); err != nil {
+	var artifactServerTLSConfig, eventTLSConfig *tls.Config
+	var spiffeBroker fluxbroker.Client
+	if len(authorizedArtifactServers) > 0 || len(authorizedEventServers) > 0 ||
+		spiffeBrokerEndpoint != "" || len(spiffeBrokerIDs) > 0 {
+		source, err := workloadapi.NewX509Source(ctx)
+		if err != nil {
+			setupLog.Error(err, "unable to create SPIFFE X.509 source")
+			os.Exit(1)
+		}
+		defer func() {
+			if err := source.Close(); err != nil {
+				setupLog.Error(err, "unable to close SPIFFE X.509 source")
+			}
+		}()
+
+		if len(authorizedArtifactServers) > 0 {
+			artifactServerTLSConfig, err = fluxspiffe.BuildTLSConfig(source, authorizedArtifactServers...)
+			if err != nil {
+				setupLog.Error(err, "unable to configure SPIFFE mTLS for the artifact fetcher")
+				os.Exit(1)
+			}
+			setupLog.Info("artifact fetcher will use inter-controller mTLS via SPIFFE", "spiffeIDs", authorizedArtifactServers)
+		}
+
+		if len(authorizedEventServers) > 0 {
+			eventTLSConfig, err = fluxspiffe.BuildTLSConfig(source, authorizedEventServers...)
+			if err != nil {
+				setupLog.Error(err, "unable to configure SPIFFE mTLS for the event server")
+				os.Exit(1)
+			}
+			setupLog.Info("event server will use inter-controller mTLS via SPIFFE", "spiffeIDs", authorizedEventServers)
+		}
+
+		if spiffeBrokerEndpoint != "" || len(spiffeBrokerIDs) > 0 {
+			spiffeBroker, err = fluxbroker.New(spiffeBrokerEndpoint, spiffeBrokerIDs, source)
+			if err != nil {
+				setupLog.Error(err, "unable to create SPIFFE Broker client")
+				os.Exit(1)
+			}
+			defer func() {
+				if err := spiffeBroker.Close(); err != nil {
+					setupLog.Error(err, "unable to close SPIFFE Broker client")
+				}
+			}()
+			setupLog.Info("SPIFFE Broker API",
+				"endpoint", spiffeBrokerEndpoint, "spiffeIDs", spiffeBrokerIDs)
+		}
+	}
+
+	eventRecorderOpts := []events.RecorderOption{events.WithManager(mgr)}
+	if eventTLSConfig != nil {
+		eventRecorderOpts = append(eventRecorderOpts, events.WithTLSConfig(eventTLSConfig))
+	}
+	eventRecorder, err := events.NewRecorder(ctrl.Log, eventsAddr, controllerName, eventRecorderOpts...)
+	if err != nil {
 		setupLog.Error(err, "unable to create event recorder")
 		os.Exit(1)
 	}
@@ -303,6 +357,18 @@ func main() {
 		os.Exit(1)
 	}
 
+	migrateAPIVersion, err := features.Enabled(features.MigrateAPIVersion)
+	if err != nil {
+		setupLog.Error(err, "unable to check feature gate "+features.MigrateAPIVersion)
+		os.Exit(1)
+	}
+
+	disableCommitStatusEvent, err := features.Enabled(features.DisableCommitStatusEvent)
+	if err != nil {
+		setupLog.Error(err, "unable to check feature gate "+features.DisableCommitStatusEvent)
+		os.Exit(1)
+	}
+
 	var tokenCache *pkgcache.TokenCache
 	if tokenCacheOptions.MaxSize > 0 {
 		var err error
@@ -339,31 +405,39 @@ func main() {
 	}
 
 	if err = (&controller.CueReconciler{
-		AdditiveCELDependencyCheck: additiveCELDependencyCheck,
-		AllowExternalArtifact:      allowExternalArtifact,
-		APIReader:                  mgr.GetAPIReader(),
-		ArtifactFetchRetries:       httpRetry,
-		Client:                     mgr.GetClient(),
-		ClusterReader:              clusterReader,
-		ConcurrentSSA:              concurrentSSA,
-		ControllerName:             controllerName,
-		DefaultServiceAccount:      defaultServiceAccount,
-		DependencyRequeueInterval:  requeueDependency,
-		DirectSourceFetch:          directSourceFetch,
-		DisallowedFieldManagers:    disallowedFieldManagers,
-		EventRecorder:              eventRecorder,
-		FailFast:                   failFast,
-		GroupChangeLog:             groupChangeLog,
-		KubeConfigOpts:             kubeConfigOpts,
-		Mapper:                     restMapper,
-		Metrics:                    metricsH,
-		NoCrossNamespaceRefs:       aclOptions.NoCrossNamespaceRefs,
-		NoRemoteBases:              noRemoteBases,
-		SOPSAgeSecret:              sopsAgeSecret,
-		StatusManager:              fmt.Sprintf("gotk-%s", controllerName),
-		StrictSubstitutions:        strictSubstitutions,
-		TokenCache:                 tokenCache,
-		CustomStageKinds:           customStageKinds,
+		AdditiveCELDependencyCheck:      additiveCELDependencyCheck,
+		AllowExternalArtifact:           allowExternalArtifact,
+		APIReader:                       mgr.GetAPIReader(),
+		ArtifactFetchRetries:            httpRetry,
+		ArtifactServerTLSConfig:         artifactServerTLSConfig,
+		SPIFFEBroker:                    spiffeBroker,
+		Client:                          mgr.GetClient(),
+		ClusterReader:                   clusterReader,
+		ConcurrentSSA:                   concurrentSSA,
+		ControllerName:                  controllerName,
+		DefaultServiceAccount:           defaultServiceAccount,
+		DefaultDecryptionServiceAccount: defaultDecryptionServiceAccount,
+		DefaultKubeConfigServiceAccount: defaultKubeConfigServiceAccount,
+		DependencyRequeueInterval:       requeueDependency,
+		DisableCommitStatusEvent:        disableCommitStatusEvent,
+		DirectSourceFetch:               directSourceFetch,
+		DisallowedFieldManagers:         disallowedFieldManagers,
+		OverrideManagersBeforeDryRun:    overrideManagersBeforeDryRun,
+		EventRecorder:                   eventRecorder,
+		FailFast:                        failFast,
+		GroupChangeLog:                  groupChangeLog,
+		KubeConfigOpts:                  kubeConfigOpts,
+		Mapper:                          restMapper,
+		Metrics:                         metricsH,
+		MigrateAPIVersion:               migrateAPIVersion,
+		NoCrossNamespaceRefs:            aclOptions.NoCrossNamespaceRefs,
+		NoRemoteBases:                   noRemoteBases,
+		SOPSAgeSecret:                   sopsAgeSecret,
+		SOPSVaultConfigMap:              sopsVaultConfigMap,
+		StatusManager:                   fmt.Sprintf("gotk-%s", controllerName),
+		StrictSubstitutions:             strictSubstitutions,
+		TokenCache:                      tokenCache,
+		CustomStageKinds:                customStageKinds,
 	}).SetupWithManager(ctx, mgr, controller.CueReconcilerOptions{
 		RateLimiter:                runtimeCtrl.GetRateLimiter(rateLimiterOptions),
 		WatchConfigs:               watchConfigs,
@@ -376,9 +450,35 @@ func main() {
 	}
 	// +kubebuilder:scaffold:builder
 
+	purgeStaleTempDirs(ctx)
+
 	setupLog.Info("starting manager")
 	if err := mgr.Start(ctx); err != nil {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
+}
+
+// purgeStaleTempDirs removes the tmp dirs left behind by a previous process
+// that exited without running its deferred cleanup. The dirs are listed
+// synchronously, before the reconcilers start creating new ones, and removed
+// in the background so that the manager startup is not delayed.
+func purgeStaleTempDirs(ctx context.Context) {
+	const purgeTimeout = 2 * time.Minute
+
+	dirs, err := controller.ListStaleTempDirs(os.TempDir())
+	if err != nil {
+		setupLog.Error(err, "unable to list stale tmp dirs")
+		return
+	}
+	if len(dirs) == 0 {
+		return
+	}
+
+	setupLog.Info("purging stale tmp dirs", "count", len(dirs))
+	go func() {
+		ctx, cancel := context.WithTimeout(ctx, purgeTimeout)
+		defer cancel()
+		controller.PurgeTempDirs(ctx, setupLog, dirs)
+	}()
 }

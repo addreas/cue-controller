@@ -19,10 +19,12 @@ package controller
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"cuelang.org/go/cue"
@@ -41,7 +43,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	kerrors "k8s.io/apimachinery/pkg/util/errors"
-	kuberecorder "k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -51,7 +52,7 @@ import (
 	"github.com/fluxcd/cli-utils/pkg/kstatus/polling/engine"
 	"github.com/fluxcd/cli-utils/pkg/object"
 	apiacl "github.com/fluxcd/pkg/apis/acl"
-	eventv1 "github.com/fluxcd/pkg/apis/event/v1beta1"
+	eventv1 "github.com/fluxcd/pkg/apis/event/v1"
 	"github.com/fluxcd/pkg/apis/meta"
 	"github.com/fluxcd/pkg/auth"
 	authutils "github.com/fluxcd/pkg/auth/utils"
@@ -62,16 +63,19 @@ import (
 	runtimeClient "github.com/fluxcd/pkg/runtime/client"
 	"github.com/fluxcd/pkg/runtime/conditions"
 	runtimeCtrl "github.com/fluxcd/pkg/runtime/controller"
+	"github.com/fluxcd/pkg/runtime/events"
 	"github.com/fluxcd/pkg/runtime/jitter"
 	"github.com/fluxcd/pkg/runtime/patch"
 	"github.com/fluxcd/pkg/runtime/statusreaders"
+	fluxbroker "github.com/fluxcd/pkg/spiffe/brokerapi"
 	"github.com/fluxcd/pkg/ssa"
+	"github.com/fluxcd/pkg/ssa/jsondiff"
 	"github.com/fluxcd/pkg/ssa/normalize"
 	ssautil "github.com/fluxcd/pkg/ssa/utils"
 	"github.com/fluxcd/pkg/tar"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 
-	cuev1 "github.com/addreas/cue-controller/api/v1beta2"
+	cuev1 "github.com/addreas/cue-controller/api/v1"
 	"github.com/addreas/cue-controller/internal/inventory"
 )
 
@@ -87,7 +91,7 @@ import (
 // CueReconciler reconciles a CueExport object
 type CueReconciler struct {
 	client.Client
-	kuberecorder.EventRecorder
+	EventRecorder events.Recorder
 	runtimeCtrl.Metrics
 
 	// Kubernetes options
@@ -103,26 +107,34 @@ type CueReconciler struct {
 
 	// Multi-tenancy and security options
 
-	DefaultServiceAccount   string
-	DisallowedFieldManagers []string
-	NoCrossNamespaceRefs    bool
-	NoRemoteBases           bool
-	SOPSAgeSecret           string
-	TokenCache              *cache.TokenCache
+	DefaultServiceAccount           string
+	DefaultDecryptionServiceAccount string
+	DefaultKubeConfigServiceAccount string
+	DisallowedFieldManagers         []string
+	// OverrideManagersBeforeDryRun lists field managers taken over before the dry-run.
+	OverrideManagersBeforeDryRun []string
+	NoCrossNamespaceRefs         bool
+	NoRemoteBases                bool
+	SOPSAgeSecret                string
+	SOPSVaultConfigMap           string
+	TokenCache                   *cache.TokenCache
+	SPIFFEBroker                 fluxbroker.Interface
 
-	HTTPRetry int
 	// Retry and requeue options
 
 	ArtifactFetchRetries      int
+	ArtifactServerTLSConfig   *tls.Config
 	DependencyRequeueInterval time.Duration
 
 	// Feature gates
 
 	AdditiveCELDependencyCheck bool
 	AllowExternalArtifact      bool
+	DisableCommitStatusEvent   bool
 	DirectSourceFetch          bool
 	FailFast                   bool
 	GroupChangeLog             bool
+	MigrateAPIVersion          bool
 	StrictSubstitutions        bool
 }
 
@@ -132,11 +144,24 @@ func (r *CueReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result
 
 	obj := &cuev1.CueExport{}
 	if err := r.Get(ctx, req.NamespacedName, obj); err != nil {
+		if apierrors.IsNotFound(err) && r.Metrics.MetricsRecorder != nil {
+			// The deferred recording below is not registered when the object is
+			// already gone, so delete any existing duration series for it.
+			r.Metrics.MetricsRecorder.DeleteDuration(corev1.ObjectReference{
+				Kind:      cuev1.CueExportKind,
+				Name:      req.Name,
+				Namespace: req.Namespace,
+			})
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
 	// Initialize the runtime patcher with the current version of the object.
 	patcher := patch.NewSerialPatcher(obj, r.Client)
+
+	// The source is resolved further down the reconciliation; capture it here
+	// so the deferred success event can reference it as the event source.
+	var artifactSource sourcev1.Source
 
 	// Finalise the reconciliation and report the results.
 	defer func() {
@@ -148,7 +173,7 @@ func (r *CueReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result
 		// Record Prometheus metrics.
 		r.Metrics.RecordDuration(ctx, obj, reconcileStart)
 
-		// Do not proceed if the Kustomization is suspended
+		// Do not proceed if the CueExport is suspended
 		if obj.Spec.Suspend {
 			return
 		}
@@ -159,16 +184,22 @@ func (r *CueReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result
 				time.Since(reconcileStart).String(),
 				obj.Spec.Interval.Duration.String())
 			log.Info(msg, "revision", obj.Status.LastAttemptedRevision)
-			r.event(obj, obj.Status.LastAppliedRevision, obj.Status.LastAppliedOriginRevision, eventv1.EventSeverityInfo, msg,
-				map[string]string{
-					cuev1.GroupVersion.Group + "/" + eventv1.MetaCommitStatusKey: eventv1.MetaCommitStatusUpdateValue,
-				})
+			// The success event is used by notification-controller to update
+			// the Git commit status. Skip it when the feature gate is enabled.
+			if !r.DisableCommitStatusEvent {
+				r.event(obj, artifactSource, obj.Status.LastAppliedRevision, obj.Status.LastAppliedOriginRevision, eventv1.EventSeverityInfo,
+					cuev1.ActionReconcile, msg,
+					map[string]string{
+						cuev1.GroupVersion.Group + "/" + eventv1.MetaCommitStatusKey: eventv1.MetaCommitStatusUpdateValue,
+					},
+				)
+			}
 		}
 	}()
 
 	// Prune managed resources if the object is under deletion.
 	if !obj.ObjectMeta.DeletionTimestamp.IsZero() {
-		return r.finalize(ctx, obj)
+		return r.finalize(ctx, obj, artifactSource)
 	}
 
 	// Add finalizer first if it doesn't exist to avoid the race condition
@@ -193,12 +224,12 @@ func (r *CueReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result
 		conditions.MarkFalse(obj, meta.ReadyCondition, meta.InvalidCELExpressionReason, "%s", errMsg)
 		conditions.MarkStalled(obj, meta.InvalidCELExpressionReason, "%s", errMsg)
 		obj.Status.ObservedGeneration = obj.Generation
-		r.event(obj, "", "", eventv1.EventSeverityError, errMsg, nil)
+		r.event(obj, artifactSource, "", "", eventv1.EventSeverityError, cuev1.ActionHealthCheck, errMsg, nil)
 		return ctrl.Result{}, reconcile.TerminalError(err)
 	}
 
 	// Resolve the source reference and requeue the reconciliation if the source is not found.
-	artifactSource, err := r.getSource(ctx, obj)
+	artifactSource, err = r.getSource(ctx, obj)
 	if err != nil {
 		conditions.MarkFalse(obj, meta.ReadyCondition, meta.ArtifactFailedReason, "%s", err)
 
@@ -211,7 +242,7 @@ func (r *CueReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result
 		if acl.IsAccessDenied(err) {
 			conditions.MarkFalse(obj, meta.ReadyCondition, apiacl.AccessDeniedReason, "%s", err)
 			conditions.MarkStalled(obj, apiacl.AccessDeniedReason, "%s", err)
-			r.event(obj, "", "", eventv1.EventSeverityError, err.Error(), nil)
+			r.event(obj, artifactSource, "", "", eventv1.EventSeverityError, cuev1.ActionResolveSource, err.Error(), nil)
 			return ctrl.Result{}, reconcile.TerminalError(err)
 		}
 
@@ -238,7 +269,7 @@ func (r *CueReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result
 				conditions.MarkFalse(obj, meta.ReadyCondition, meta.InvalidCELExpressionReason, "%s", errMsg)
 				conditions.MarkStalled(obj, meta.InvalidCELExpressionReason, "%s", errMsg)
 				obj.Status.ObservedGeneration = obj.Generation
-				r.event(obj, revision, originRevision, eventv1.EventSeverityError, errMsg, nil)
+				r.event(obj, artifactSource, revision, originRevision, eventv1.EventSeverityError, cuev1.ActionCheckDependencies, errMsg, nil)
 				return ctrl.Result{}, err
 			}
 
@@ -246,7 +277,7 @@ func (r *CueReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result
 			conditions.MarkFalse(obj, meta.ReadyCondition, meta.DependencyNotReadyReason, "%s", err)
 			msg := fmt.Sprintf("Dependencies do not meet ready condition, retrying in %s", r.DependencyRequeueInterval.String())
 			log.Info(msg)
-			r.event(obj, revision, originRevision, eventv1.EventSeverityInfo, msg, nil)
+			r.event(obj, artifactSource, revision, originRevision, eventv1.EventSeverityInfo, cuev1.ActionCheckDependencies, msg, nil)
 			return ctrl.Result{RequeueAfter: r.DependencyRequeueInterval}, nil
 		}
 		log.Info("All dependencies are ready, proceeding with reconciliation")
@@ -255,9 +286,14 @@ func (r *CueReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result
 	// Reconcile the latest revision.
 	reconcileErr := r.reconcile(ctx, obj, artifactSource, patcher, statusReader)
 
-	// Requeue at the specified retry interval if the artifact tarball is not found.
-	if errors.Is(reconcileErr, fetch.ErrFileNotFound) {
-		msg := fmt.Sprintf("Source is not ready, artifact not found, retrying in %s", r.DependencyRequeueInterval.String())
+	// Requeue at the dependency interval if the artifact tarball is not found or
+	// its digest doesn't match, as the source status may not be updated yet.
+	if errors.Is(reconcileErr, fetch.ErrFileNotFound) || errors.Is(reconcileErr, fetch.ErrDigestMismatch) {
+		cause := "artifact not found"
+		if errors.Is(reconcileErr, fetch.ErrDigestMismatch) {
+			cause = "artifact digest changed"
+		}
+		msg := fmt.Sprintf("Source is not ready, %s, retrying in %s", cause, r.DependencyRequeueInterval.String())
 		conditions.MarkFalse(obj, meta.ReadyCondition, meta.ArtifactFailedReason, "%s", msg)
 		log.Info(msg)
 		return ctrl.Result{RequeueAfter: r.DependencyRequeueInterval}, nil
@@ -270,10 +306,15 @@ func (r *CueReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result
 			meta.HealthCheckCanceledReason,
 			"New reconciliation triggered by %s/%s/%s", qes.Kind, qes.Namespace, qes.Name)
 		ctrl.LoggerFrom(ctx).Info("New reconciliation triggered, canceling health checks", "trigger", qes)
-		r.event(obj, revision, originRevision, eventv1.EventSeverityInfo,
+		r.event(obj, artifactSource, revision, originRevision, eventv1.EventSeverityInfo, cuev1.ActionHealthCheck,
 			fmt.Sprintf("Health checks canceled due to new reconciliation triggered by %s/%s/%s",
 				qes.Kind, qes.Namespace, qes.Name), nil)
-		return ctrl.Result{}, nil
+
+		// Requeue immediately to ensure the object is reconciled against the new revision in the eventuality
+		// of stale runtime cache that would cause the source predicate filter to drop the reconcile request.
+		// In the case where the cache is fresh and the object is already in the queue, the new reconcile request
+		// will be dropped by the controller runtime dedupe logic, so we don't risk reconciling twice the same revision.
+		return ctrl.Result{Requeue: true}, nil
 	}
 
 	// Broadcast the reconciliation failure and requeue at the specified retry interval.
@@ -283,7 +324,7 @@ func (r *CueReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result
 			obj.GetRetryInterval().String()),
 			"revision",
 			revision)
-		r.event(obj, revision, originRevision, eventv1.EventSeverityError,
+		r.event(obj, artifactSource, revision, originRevision, eventv1.EventSeverityError, cuev1.ActionReconcile,
 			reconcileErr.Error(), nil)
 		return ctrl.Result{RequeueAfter: obj.GetRetryInterval()}, nil
 	}
@@ -318,7 +359,7 @@ func (r *CueReconciler) reconcile(
 	}
 
 	// Create tmp dir.
-	tmpDir, err := MkdirTempAbs("", "cue-export-")
+	tmpDir, err := MkdirTempAbs("", TempDirPrefix)
 	if err != nil {
 		err = fmt.Errorf("tmp dir error: %w", err)
 		conditions.MarkFalse(obj, meta.ReadyCondition, sourcev1.DirCreationFailedReason, "%s", err)
@@ -338,27 +379,31 @@ func (r *CueReconciler) reconcile(
 	}
 
 	// Download artifact and extract files to the tmp dir.
-	fetcher := fetch.New(
+	fetchOpts := []fetch.Option{
 		fetch.WithLogger(ctrl.LoggerFrom(ctx)),
 		fetch.WithRetries(r.ArtifactFetchRetries),
 		fetch.WithMaxDownloadSize(tar.UnlimitedUntarSize),
 		fetch.WithUntar(tar.WithMaxUntarSize(tar.UnlimitedUntarSize)),
 		fetch.WithHostnameOverwrite(sourceLocalhost),
-	)
-	if err = fetcher.Fetch(src.GetArtifact().URL, src.GetArtifact().Digest, tmpDir); err != nil {
+	}
+	if r.ArtifactServerTLSConfig != nil {
+		fetchOpts = append(fetchOpts, fetch.WithTLSConfig(r.ArtifactServerTLSConfig))
+	}
+	fetcher := fetch.New(fetchOpts...)
+	if err = fetcher.FetchWithContext(ctx, src.GetArtifact().URL, src.GetArtifact().Digest, tmpDir); err != nil {
 		conditions.MarkFalse(obj, meta.ReadyCondition, meta.ArtifactFailedReason, "%s", err)
 		return err
 	}
 
 	moduleRootPath, err := securejoin.SecureJoin(tmpDir, obj.Spec.Root)
 	if err != nil {
-		conditions.MarkFalse(obj, meta.ReadyCondition, cuev1.ArtifactFailedReason, "%s", err.Error())
+		conditions.MarkFalse(obj, meta.ReadyCondition, meta.ArtifactFailedReason, "%s", err.Error())
 		return err
 	}
 
 	if _, err := os.Stat(moduleRootPath); err != nil {
 		err = fmt.Errorf("root path not found: %w", err)
-		conditions.MarkFalse(obj, meta.ReadyCondition, cuev1.ArtifactFailedReason, "%s", err.Error())
+		conditions.MarkFalse(obj, meta.ReadyCondition, meta.ArtifactFailedReason, "%s", err.Error())
 	}
 
 	// check build path exists
@@ -465,22 +510,11 @@ func (r *CueReconciler) reconcile(
 	}
 
 	// Validate and apply resources in stages.
-	drifted, changeSetWithSkipped, err := r.apply(ctx, resourceManager, obj, revision, originRevision, objects)
+	drifted, changeSet, err := r.apply(ctx, resourceManager, obj, src, revision, originRevision, objects)
 	if err != nil {
 		obj.Status.History.Upsert(checksum, time.Now(), time.Since(reconcileStart), meta.ReconciliationFailedReason, historyMeta)
 		conditions.MarkFalse(obj, meta.ReadyCondition, meta.ReconciliationFailedReason, "%s", err)
 		return err
-	}
-
-	// Filter out skipped entries from the change set.
-	changeSet := ssa.NewChangeSet()
-	skippedSet := make(map[object.ObjMetadata]struct{})
-	for _, entry := range changeSetWithSkipped.Entries {
-		if entry.Action == ssa.SkippedAction {
-			skippedSet[entry.ObjMetadata] = struct{}{}
-		} else {
-			changeSet.Add(entry)
-		}
 	}
 
 	// Create an inventory from the reconciled resources.
@@ -496,7 +530,7 @@ func (r *CueReconciler) reconcile(
 	obj.Status.Inventory = newInventory
 
 	// Detect stale resources which are subject to garbage collection.
-	staleObjects, err := inventory.Diff(oldInventory, newInventory, skippedSet)
+	staleObjects, err := inventory.Diff(oldInventory, newInventory)
 	if err != nil {
 		obj.Status.History.Upsert(checksum, time.Now(), time.Since(reconcileStart), meta.ReconciliationFailedReason, historyMeta)
 		conditions.MarkFalse(obj, meta.ReadyCondition, meta.ReconciliationFailedReason, "%s", err)
@@ -504,7 +538,11 @@ func (r *CueReconciler) reconcile(
 	}
 
 	// Run garbage collection for stale resources that do not have pruning disabled.
-	if _, err := r.prune(ctx, resourceManager, obj, revision, originRevision, staleObjects); err != nil {
+	// On failure, re-track the objects whose DELETE wasn't confirmed so that the
+	// next reconcile retries — otherwise status.Inventory advances past them
+	// and they leak as untracked orphans (issue #1664).
+	if _, survivors, err := r.prune(ctx, resourceManager, obj, src, revision, originRevision, staleObjects); err != nil {
+		inventory.Merge(obj.Status.Inventory, survivors)
 		obj.Status.History.Upsert(checksum, time.Now(), time.Since(reconcileStart), meta.PruneFailedReason, historyMeta)
 		conditions.MarkFalse(obj, meta.ReadyCondition, meta.PruneFailedReason, "%s", err)
 		return err
@@ -516,11 +554,12 @@ func (r *CueReconciler) reconcile(
 		resourceManager,
 		patcher,
 		obj,
+		src,
 		revision,
 		originRevision,
 		isNewRevision,
 		drifted,
-		changeSet.ToObjMetadataSet(),
+		changeSet,
 		ssautil.ExtractJobsWithTTL(objects)); err != nil {
 
 		if errors.Is(err, &runtimeCtrl.QueueEventSource{}) {
@@ -550,7 +589,7 @@ func (r *CueReconciler) reconcile(
 	return nil
 }
 
-// checkDependencies checks if the dependencies of the current Kustomization are ready.
+// checkDependencies checks if the dependencies of the current CueExport are ready.
 // To be considered ready, a dependencies must meet the following criteria:
 // - The dependency exists in the API server.
 // - The CEL expression (if provided) must evaluate to true.
@@ -561,7 +600,7 @@ func (r *CueReconciler) checkDependencies(ctx context.Context,
 	obj *cuev1.CueExport,
 	source sourcev1.Source) error {
 
-	// Convert the Kustomization object to Unstructured for CEL evaluation.
+	// Convert the CueExport object to Unstructured for CEL evaluation.
 	objMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
 	if err != nil {
 		return fmt.Errorf("failed to convert CueExport to unstructured: %w", err)
@@ -958,6 +997,7 @@ func marshalMaybeList(value cue.Value) ([][]byte, error) {
 func (r *CueReconciler) apply(ctx context.Context,
 	manager *ssa.ResourceManager,
 	obj *cuev1.CueExport,
+	src sourcev1.Source,
 	revision string,
 	originRevision string,
 	objects []*unstructured.Unstructured) (bool, *ssa.ChangeSet, error) {
@@ -984,6 +1024,40 @@ func (r *CueReconciler) apply(ctx context.Context,
 		fmt.Sprintf("%s/force", cuev1.GroupVersion.Group): cuev1.EnabledValue,
 	}
 	applyOpts.CustomStageKinds = r.CustomStageKinds
+	applyOpts.MigrateAPIVersion = r.MigrateAPIVersion
+	var ownershipWarning sync.Once
+	var ownershipConflictsMu sync.Mutex
+	ownershipConflicts := make(map[string]string)
+	applyOpts.OnOwnershipConflict = func(subject string, previousOwner types.NamespacedName) {
+		ownershipConflictsMu.Lock()
+		ownershipConflicts[subject] = previousOwner.String()
+		ownershipConflictsMu.Unlock()
+		ownershipWarning.Do(func() {
+			r.EventRecorder.Eventf(obj, src, corev1.EventTypeWarning, "OwnershipConflict", cuev1.ActionApply.String(),
+				"Resources are also managed by other CueExports, fields may be overwritten. See controller logs for details.")
+		})
+	}
+
+	if len(obj.Spec.Ignore) > 0 {
+		ignoreRules := make([]jsondiff.IgnoreRule, len(obj.Spec.Ignore))
+		for i, rule := range obj.Spec.Ignore {
+			ignoreRules[i] = jsondiff.IgnoreRule{
+				Paths: rule.Paths,
+			}
+			if rule.Target != nil {
+				ignoreRules[i].Selector = &jsondiff.Selector{
+					Group:              rule.Target.Group,
+					Version:            rule.Target.Version,
+					Kind:               rule.Target.Kind,
+					Name:               rule.Target.Name,
+					Namespace:          rule.Target.Namespace,
+					AnnotationSelector: rule.Target.AnnotationSelector,
+					LabelSelector:      rule.Target.LabelSelector,
+				}
+			}
+		}
+		applyOpts.DriftIgnoreRules = ignoreRules
+	}
 
 	fieldManagers := []ssa.FieldManager{
 		{
@@ -1020,12 +1094,29 @@ func (r *CueReconciler) apply(ctx context.Context,
 		})
 	}
 
+	// Taken over before the dry-run, so the default managers are not included.
+	// Exact match because a wrong match changes ownership before validation.
+	var fieldManagersBeforeDryRun []ssa.FieldManager
+	for _, fieldManager := range r.OverrideManagersBeforeDryRun {
+		fieldManagersBeforeDryRun = append(fieldManagersBeforeDryRun, ssa.FieldManager{
+			Name:          fieldManager,
+			OperationType: metav1.ManagedFieldsOperationApply,
+			ExactMatch:    true,
+		})
+		fieldManagersBeforeDryRun = append(fieldManagersBeforeDryRun, ssa.FieldManager{
+			Name:          fieldManager,
+			OperationType: metav1.ManagedFieldsOperationUpdate,
+			ExactMatch:    true,
+		})
+	}
+
 	applyOpts.Cleanup = ssa.ApplyCleanupOptions{
 		Annotations: []string{
 			// remove the kubectl annotation
 			corev1.LastAppliedConfigAnnotation,
 		},
-		FieldManagers: fieldManagers,
+		FieldManagers:             fieldManagers,
+		FieldManagersBeforeDryRun: fieldManagersBeforeDryRun,
 		Exclusions: map[string]string{
 			fmt.Sprintf("%s/ssa", cuev1.GroupVersion.Group): cuev1.MergeValue,
 		},
@@ -1038,13 +1129,18 @@ func (r *CueReconciler) apply(ctx context.Context,
 	if len(objects) > 0 {
 		changeSet, err := manager.ApplyAllStaged(ctx, objects, applyOpts)
 
+		if len(ownershipConflicts) > 0 {
+			log.Info("Resources are also managed by other CueExports", "conflicts", ownershipConflicts)
+		}
+
 		if changeSet != nil && len(changeSet.Entries) > 0 {
 			resultSet.Append(changeSet.Entries)
 
 			// filter out the objects that have not changed
 			for _, change := range changeSet.Entries {
 				if HasChanged(change.Action) {
-					changeSetLog.WriteString(change.String() + "\n")
+					changeSetLog.WriteString(change.String())
+					changeSetLog.WriteString("\n")
 				}
 			}
 		}
@@ -1067,7 +1163,7 @@ func (r *CueReconciler) apply(ctx context.Context,
 	// emit event only if the server-side apply resulted in changes
 	applyLog := strings.TrimSuffix(changeSetLog.String(), "\n")
 	if applyLog != "" {
-		r.event(obj, revision, originRevision, eventv1.EventSeverityInfo, applyLog, nil)
+		r.event(obj, src, revision, originRevision, eventv1.EventSeverityInfo, cuev1.ActionApply, applyLog, nil)
 	}
 
 	return applyLog != "", resultSet, nil
@@ -1077,12 +1173,24 @@ func (r *CueReconciler) checkHealth(ctx context.Context,
 	manager *ssa.ResourceManager,
 	patcher *patch.SerialPatcher,
 	obj *cuev1.CueExport,
+	src sourcev1.Source,
 	revision string,
 	originRevision string,
 	isNewRevision bool,
 	drifted bool,
-	objects object.ObjMetadataSet,
+	changeSet *ssa.ChangeSet,
 	jobsWithTTL object.ObjMetadataSet) error {
+
+	// We should not check the health of skipped objects, as they are chosen
+	// to be ignored by the user and may not be in a healthy state.
+	changeSetWithoutSkipped := ssa.NewChangeSet()
+	for _, entry := range changeSet.Entries {
+		if entry.Action != ssa.SkippedAction {
+			changeSetWithoutSkipped.Add(entry)
+		}
+	}
+	objects := changeSetWithoutSkipped.ToObjMetadataSet()
+
 	if len(obj.Spec.HealthChecks) == 0 && !obj.Spec.Wait {
 		conditions.Delete(obj, meta.HealthyCondition)
 		return nil
@@ -1143,7 +1251,7 @@ func (r *CueReconciler) checkHealth(ctx context.Context,
 	// Emit recovery event if the previous health check failed.
 	msg := fmt.Sprintf("Health check passed in %s", time.Since(checkStart).String())
 	if !wasHealthy || (isNewRevision && drifted) {
-		r.event(obj, revision, originRevision, eventv1.EventSeverityInfo, msg, nil)
+		r.event(obj, src, revision, originRevision, eventv1.EventSeverityInfo, cuev1.ActionHealthCheck, msg, nil)
 	}
 
 	conditions.MarkTrue(obj, meta.HealthyCondition, meta.SucceededReason, "%s", msg)
@@ -1154,40 +1262,70 @@ func (r *CueReconciler) checkHealth(ctx context.Context,
 	return nil
 }
 
+// prune issues delete requests for the given stale objects. In addition to the
+// changed/error return, it returns the slice of objects whose deletion was NOT
+// confirmed by the apiserver (e.g. rejected by an admission webhook). Callers
+// must merge those survivors back into status.Inventory; otherwise the next
+// reconcile's old-vs-new diff will not surface them again and they become
+// untracked orphans labeled with this CueExport. See issue #1664.
 func (r *CueReconciler) prune(ctx context.Context,
 	manager *ssa.ResourceManager,
 	obj *cuev1.CueExport,
+	src sourcev1.Source,
 	revision string,
 	originRevision string,
-	objects []*unstructured.Unstructured) (bool, error) {
+	objects []*unstructured.Unstructured) (bool, []*unstructured.Unstructured, error) {
 	if !obj.Spec.Prune {
-		return false, nil
+		return false, nil, nil
 	}
 
 	log := ctrl.LoggerFrom(ctx)
 
-	opts := ssa.DeleteOptions{
-		PropagationPolicy: metav1.DeletePropagationBackground,
-		Inclusions:        manager.GetOwnerLabels(obj.Name, obj.Namespace),
-		Exclusions: map[string]string{
-			fmt.Sprintf("%s/prune", cuev1.GroupVersion.Group):     cuev1.DisabledValue,
-			fmt.Sprintf("%s/reconcile", cuev1.GroupVersion.Group): cuev1.DisabledValue,
-		},
-	}
-
-	changeSet, err := manager.DeleteAll(ctx, objects, opts)
+	changeSet, err := deleteObjects(ctx, obj, manager, objects)
 	if err != nil {
-		return false, err
+		// Identify objects whose DELETE wasn't confirmed (apiserver rejected,
+		// transient error, etc.) so the caller can re-track them. SkippedAction
+		// entries are intentional opt-outs (cue.toolkit.fluxcd.io/prune:
+		// disabled) and are treated as settled, otherwise we'd cause an endless
+		// retry of a delete the operator explicitly disabled.
+		return false, pruneSurvivors(objects, changeSet), err
 	}
 
 	// emit event only if the prune operation resulted in changes
 	if changeSet != nil && len(changeSet.Entries) > 0 {
 		log.Info(fmt.Sprintf("garbage collection completed: %s", changeSet.String()))
-		r.event(obj, revision, originRevision, eventv1.EventSeverityInfo, changeSet.String(), nil)
-		return true, nil
+		r.event(obj, src, revision, originRevision, eventv1.EventSeverityInfo, cuev1.ActionPrune, changeSet.String(), nil)
+		return true, nil, nil
 	}
 
-	return false, nil
+	return false, nil, nil
+}
+
+// pruneSurvivors returns the subset of objects whose DELETE was not confirmed
+// by the apiserver — i.e. objects without a corresponding DeletedAction or
+// SkippedAction entry in the returned ChangeSet. These should be re-merged into
+// status.Inventory so subsequent reconciles retry their prune. See #1664.
+func pruneSurvivors(objects []*unstructured.Unstructured, changeSet *ssa.ChangeSet) []*unstructured.Unstructured {
+	if len(objects) == 0 {
+		return nil
+	}
+	settled := make(map[string]bool)
+	if changeSet != nil {
+		for _, entry := range changeSet.Entries {
+			switch entry.Action {
+			case ssa.DeletedAction, ssa.SkippedAction:
+				settled[entry.ObjMetadata.String()] = true
+			}
+		}
+	}
+	var survivors []*unstructured.Unstructured
+	for _, obj := range objects {
+		id := object.UnstructuredToObjMetadata(obj).String()
+		if !settled[id] {
+			survivors = append(survivors, obj)
+		}
+	}
+	return survivors
 }
 
 // finalizerShouldDeleteResources determines if resources should be deleted
@@ -1214,14 +1352,14 @@ func finalizerShouldDeleteResources(obj *cuev1.CueExport) bool {
 	}
 }
 
-// finalize handles the finalization logic for a Kustomization resource during its deletion process.
-// Managed resources are pruned based on the deletion policy and suspended state of the Kustomization.
+// finalize handles the finalization logic for a CueExport resource during its deletion process.
+// Managed resources are pruned based on the deletion policy and suspended state of the CueExport.
 // When the policy is set to WaitForTermination, the function blocks and waits for the resources
 // to be terminated by the Kubernetes Garbage Collector for the specified timeout duration.
 // If the service account used for impersonation is no longer available or if a timeout occurs
 // while waiting for resources to be terminated, an error is logged and the finalizer is removed.
 func (r *CueReconciler) finalize(ctx context.Context,
-	obj *cuev1.CueExport) (ctrl.Result, error) {
+	obj *cuev1.CueExport, src sourcev1.Source) (ctrl.Result, error) {
 	log := ctrl.LoggerFrom(ctx)
 	if finalizerShouldDeleteResources(obj) {
 		objects, _ := inventory.List(obj.Status.Inventory)
@@ -1260,25 +1398,18 @@ func (r *CueReconciler) finalize(ctx context.Context,
 				Group: cuev1.GroupVersion.Group,
 			})
 
-			opts := ssa.DeleteOptions{
-				PropagationPolicy: metav1.DeletePropagationBackground,
-				Inclusions:        resourceManager.GetOwnerLabels(obj.Name, obj.Namespace),
-				Exclusions: map[string]string{
-					fmt.Sprintf("%s/prune", cuev1.GroupVersion.Group):     cuev1.DisabledValue,
-					fmt.Sprintf("%s/reconcile", cuev1.GroupVersion.Group): cuev1.DisabledValue,
-				},
-			}
-
-			changeSet, err := resourceManager.DeleteAll(ctx, objects, opts)
+			changeSet, err := deleteObjects(ctx, obj, resourceManager, objects)
 			if err != nil {
-				r.event(obj, obj.Status.LastAppliedRevision, obj.Status.LastAppliedOriginRevision, eventv1.EventSeverityError, "pruning for deleted resource failed", nil)
+				r.event(obj, src, obj.Status.LastAppliedRevision, obj.Status.LastAppliedOriginRevision,
+					eventv1.EventSeverityError, cuev1.ActionFinalize, "pruning for deleted resource failed", nil)
 				// Return the error so we retry the failed garbage collection
 				return ctrl.Result{}, err
 			}
 
 			if changeSet != nil && len(changeSet.Entries) > 0 {
 				// Emit event with the resources marked for deletion.
-				r.event(obj, obj.Status.LastAppliedRevision, obj.Status.LastAppliedOriginRevision, eventv1.EventSeverityInfo, changeSet.String(), nil)
+				r.event(obj, src, obj.Status.LastAppliedRevision, obj.Status.LastAppliedOriginRevision,
+					eventv1.EventSeverityInfo, cuev1.ActionFinalize, changeSet.String(), nil)
 
 				// Wait for the resources marked for deletion to be terminated.
 				if obj.GetDeletionPolicy() == cuev1.DeletionPolicyWaitForTermination {
@@ -1289,7 +1420,8 @@ func (r *CueReconciler) finalize(ctx context.Context,
 						// Emit an event and log the error if a timeout occurs.
 						msg := "failed to wait for resources termination"
 						log.Error(err, msg)
-						r.event(obj, obj.Status.LastAppliedRevision, obj.Status.LastAppliedOriginRevision, eventv1.EventSeverityError, msg, nil)
+						r.event(obj, src, obj.Status.LastAppliedRevision, obj.Status.LastAppliedOriginRevision,
+							eventv1.EventSeverityError, cuev1.ActionWaitForTermination, msg, nil)
 					}
 				}
 			}
@@ -1297,7 +1429,8 @@ func (r *CueReconciler) finalize(ctx context.Context,
 			// when the account to impersonate is gone, log the stale objects and continue with the finalization
 			msg := fmt.Sprintf("unable to prune objects: \n%s", ssautil.FmtUnstructuredList(objects))
 			log.Error(fmt.Errorf("skiping pruning, failed to find account to impersonate"), msg)
-			r.event(obj, obj.Status.LastAppliedRevision, obj.Status.LastAppliedOriginRevision, eventv1.EventSeverityError, msg, nil)
+			r.event(obj, src, obj.Status.LastAppliedRevision, obj.Status.LastAppliedOriginRevision,
+				eventv1.EventSeverityError, cuev1.ActionFinalize, msg, nil)
 		}
 	}
 
@@ -1314,7 +1447,12 @@ func (r *CueReconciler) finalize(ctx context.Context,
 }
 
 func (r *CueReconciler) event(obj *cuev1.CueExport,
-	revision, originRevision, severity, msg string,
+	src sourcev1.Source,
+	revision string,
+	originRevision string,
+	severity string,
+	action cuev1.Action,
+	msg string,
 	metadata map[string]string) {
 	if metadata == nil {
 		metadata = map[string]string{}
@@ -1336,7 +1474,7 @@ func (r *CueReconciler) event(obj *cuev1.CueExport,
 		eventType = corev1.EventTypeWarning
 	}
 
-	r.EventRecorder.AnnotatedEventf(obj, metadata, eventType, reason, msg)
+	r.EventRecorder.AnnotatedEventf(obj, src, metadata, eventType, reason, action.String(), "%s", msg)
 }
 
 func (r *CueReconciler) finalizeStatus(ctx context.Context,
@@ -1424,24 +1562,48 @@ func (r *CueReconciler) getClientAndPoller(
 }
 
 // getProviderRESTConfigFetcher returns a ProviderRESTConfigFetcher for the
-// Kustomization object, which is used to fetch the kubeconfig for a ConfigMap
-// reference in the Kustomization spec.
+// CueExport object, which is used to fetch the kubeconfig for a ConfigMap
+// reference in the CueExport spec.
 func (r *CueReconciler) getProviderRESTConfigFetcher(obj *cuev1.CueExport) runtimeClient.ProviderRESTConfigFetcher {
 	var provider runtimeClient.ProviderRESTConfigFetcher
 	if kc := obj.Spec.KubeConfig; kc != nil && kc.SecretRef == nil && kc.ConfigMapRef != nil {
-		var opts []auth.Option
-		if r.TokenCache != nil {
-			involvedObject := cache.InvolvedObject{
-				Kind:      cuev1.CueExportKind,
-				Name:      obj.GetName(),
-				Namespace: obj.GetNamespace(),
-				Operation: cuev1.MetricFetchKubeConfig,
-			}
-			opts = append(opts, auth.WithCache(*r.TokenCache, involvedObject))
+		var opts []authutils.Option
+		if r.DefaultKubeConfigServiceAccount != "" {
+			opts = append(opts, authutils.WithDefaultServiceAccount(r.DefaultKubeConfigServiceAccount))
 		}
+		authOpts := []auth.Option{
+			auth.WithObject(cuev1.GroupVersion.Group, cuev1.CueExportKind, obj),
+			auth.WithSPIFFEBrokerAPI(r.SPIFFEBroker),
+		}
+		if r.TokenCache != nil {
+			authOpts = append(authOpts,
+				auth.WithCache(*r.TokenCache),
+				auth.WithCacheOperation(cuev1.MetricFetchKubeConfig))
+		}
+		opts = append(opts, authutils.WithAuthOptions(authOpts...))
 		provider = runtimeClient.ProviderRESTConfigFetcher(authutils.GetRESTConfigFetcher(opts...))
 	}
 	return provider
+}
+
+// deleteObjects deletes the given objects using the provided ResourceManager
+// and returns a ChangeSet containing the metadata of the deleted objects.
+func deleteObjects(
+	ctx context.Context,
+	obj *cuev1.CueExport,
+	manager *ssa.ResourceManager,
+	objects []*unstructured.Unstructured,
+) (*ssa.ChangeSet, error) {
+	opts := ssa.DeleteOptions{
+		PropagationPolicy: metav1.DeletePropagationBackground,
+		Inclusions:        manager.GetOwnerLabels(obj.Name, obj.Namespace),
+		Exclusions: map[string]string{
+			fmt.Sprintf("%s/prune", cuev1.GroupVersion.Group):     cuev1.DisabledValue,
+			fmt.Sprintf("%s/reconcile", cuev1.GroupVersion.Group): cuev1.DisabledValue,
+			fmt.Sprintf("%s/ssa", cuev1.GroupVersion.Group):       cuev1.IgnoreValue,
+		},
+	}
+	return manager.DeleteAll(ctx, objects, opts)
 }
 
 // getOriginRevision returns the origin revision of the source artifact,
