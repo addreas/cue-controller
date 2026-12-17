@@ -10,7 +10,7 @@ replace github.com/opencontainers/go-digest => github.com/opencontainers/go-dige
 
 require (
 	cuelang.org/go v0.18.1
-	github.com/addreas/cue-controller/api v1.4.0
+	github.com/addreas/cue-controller/api v1.10.3-cue
 	github.com/cyphar/filepath-securejoin v0.7.0
 	github.com/fluxcd/cli-utils v1.4.0
 	github.com/fluxcd/pkg/apis/acl v0.12.0
