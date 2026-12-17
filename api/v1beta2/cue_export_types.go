@@ -279,19 +279,12 @@ func (in CueExport) GetDeletionPolicy() string {
 	return in.Spec.DeletionPolicy
 }
 
-// GetDependsOn returns the dependencies as a list of meta.NamespacedObjectReference.
+// GetDependsOn returns the dependencies as a list of meta.DependencyReference.
 //
-// This function makes the Kustomization type conformant with the meta.ObjectWithDependencies interface
+// This function makes the CueExport type conformant with the meta.ObjectWithDependencies interface
 // and allows the controller-runtime to index CueExports by their dependencies.
-func (in CueExport) GetDependsOn() []meta.NamespacedObjectReference {
-	deps := make([]meta.NamespacedObjectReference, len(in.Spec.DependsOn))
-	for i := range in.Spec.DependsOn {
-		deps[i] = meta.NamespacedObjectReference{
-			Name:      in.Spec.DependsOn[i].Name,
-			Namespace: in.Spec.DependsOn[i].Namespace,
-		}
-	}
-	return deps
+func (in CueExport) GetDependsOn() []meta.DependencyReference {
+	return in.Spec.DependsOn
 }
 
 // GetConditions returns the status conditions of the object.
