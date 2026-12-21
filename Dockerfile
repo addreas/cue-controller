@@ -1,4 +1,4 @@
-ARG GO_VERSION=1.26
+ARG GO_VERSION=1.27
 ARG XX_VERSION=1.9.0
 
 FROM --platform=$BUILDPLATFORM tonistiigi/xx:${XX_VERSION} AS xx
@@ -28,19 +28,19 @@ COPY internal/ internal/
 
 # build
 ENV CGO_ENABLED=0
-RUN xx-go build -trimpath -a -o kustomize-controller main.go
+RUN xx-go build -trimpath -a -o cue-controller main.go
 
-FROM alpine:3.23
+FROM alpine:3.24
 
 ARG TARGETPLATFORM
 
 RUN apk --no-cache add ca-certificates tini git openssh-client gnupg \
   && update-ca-certificates
 
-COPY --from=builder /workspace/kustomize-controller /usr/local/bin/
+COPY --from=builder /workspace/cue-controller /usr/local/bin/
 
 USER 65534:65534
 
 ENV GNUPGHOME=/tmp
 
-ENTRYPOINT [ "/sbin/tini", "--", "kustomize-controller" ]
+ENTRYPOINT [ "/sbin/tini", "--", "cue-controller" ]

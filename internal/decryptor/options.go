@@ -20,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/fluxcd/pkg/cache"
+	fluxbroker "github.com/fluxcd/pkg/spiffe/brokerapi"
 )
 
 // Option is a functional option for configuring the Decryptor.
@@ -39,10 +40,41 @@ func WithTokenCache(tokenCache cache.TokenCache) Option {
 	}
 }
 
+// WithSPIFFEBroker sets the client used to fetch JWT-SVIDs for the `spiffe`
+// credential provider.
+func WithSPIFFEBroker(client fluxbroker.Interface) Option {
+	return func(o *Decryptor) {
+		o.spiffeBroker = client
+	}
+}
+
+// WithDefaultServiceAccount sets the default ServiceAccount name used
+// for decryption authentication when the CueExport does not specify
+// one in .spec.decryption.serviceAccountName.
+func WithDefaultServiceAccount(name string) Option {
+	return func(o *Decryptor) {
+		o.defaultServiceAccount = name
+	}
+}
+
 // WithSOPSAgeSecret sets the SOPSAgeSecret for the Decryptor.
 func WithSOPSAgeSecret(name, namespace string) Option {
 	return func(o *Decryptor) {
 		o.sopsAgeSecret = &types.NamespacedName{
+			Name:      name,
+			Namespace: namespace,
+		}
+	}
+}
+
+// WithVaultConfigMap sets the ConfigMap (by name and namespace)
+// mapping Vault/OpenBao addresses to the Kubernetes auth mount to use for each,
+// used to authenticate for SOPS decryption. The ConfigMap also acts as an
+// allowlist: only addresses listed in it can be used. When unset, Vault
+// Kubernetes auth is disabled.
+func WithVaultConfigMap(name, namespace string) Option {
+	return func(o *Decryptor) {
+		o.vaultConfigMap = &types.NamespacedName{
 			Name:      name,
 			Namespace: namespace,
 		}

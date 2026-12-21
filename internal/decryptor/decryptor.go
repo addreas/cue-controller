@@ -31,12 +31,15 @@ import (
 
 	gcpkmsapi "cloud.google.com/go/kms/apiv1"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
+	cryptov1 "github.com/fluxcd/pkg/apis/crypto/v1"
 	"github.com/fluxcd/pkg/auth"
 	"github.com/fluxcd/pkg/auth/aws"
 	"github.com/fluxcd/pkg/auth/azure"
 	"github.com/fluxcd/pkg/auth/gcp"
 	"github.com/fluxcd/pkg/cache"
+	fluxbroker "github.com/fluxcd/pkg/spiffe/brokerapi"
 	"github.com/getsops/sops/v3"
 	"github.com/getsops/sops/v3/aes"
 	"github.com/getsops/sops/v3/age"
@@ -69,7 +72,7 @@ const (
 	// file.
 	DecryptionAgeExt = ".agekey"
 	// DecryptionVaultTokenFileName is the name of the file containing the
-	// Hashicorp Vault token.
+	// OpenBao/Vault token.
 	DecryptionVaultTokenFileName = "sops.vault-token"
 	// DecryptionAWSKmsFile is the name of the file containing the AWS KMS
 	// credentials.
@@ -119,7 +122,7 @@ type Decryptor struct {
 	root string
 	// client is the Kubernetes client used to e.g. retrieve Secrets with.
 	client client.Client
-	// cueExport is the v1.Kustomization we are decrypting for.
+	// kustomization is the v1.Kustomization we are decrypting for.
 	// The v1.Decryption of the object is used to ImportKeys().
 	cueExport *cuev1.CueExport
 	// maxFileSize is the max size in bytes a file is allowed to have to be
@@ -132,6 +135,17 @@ type Decryptor struct {
 	checkSopsMac bool
 	// tokenCache is the cache for token credentials.
 	tokenCache *cache.TokenCache
+	// spiffeBroker fetches JWT-SVIDs for the SPIFFE credential provider.
+	spiffeBroker fluxbroker.Interface
+	// defaultServiceAccount is the default ServiceAccount name used
+	// for decryption authentication when the Kustomization does not
+	// specify one in .spec.decryption.serviceAccountName.
+	defaultServiceAccount string
+	// serviceAccountOnce guards the lazy resolution of the decryption
+	// ServiceAccount.
+	serviceAccountOnce sync.Once
+	serviceAccount     *corev1.ServiceAccount
+	serviceAccountErr  error
 
 	// gnuPGHome is the absolute path of the GnuPG home directory used to
 	// decrypt PGP data. When empty, the systems' GnuPG keyring is used.
@@ -139,9 +153,19 @@ type Decryptor struct {
 	gnuPGHome pgp.GnuPGHome
 	// ageIdentities is the set of age identities available to the decryptor.
 	ageIdentities age.ParsedIdentities
-	// vaultToken is the Hashicorp Vault token used to authenticate towards
+	// vaultToken is the OpenBao/Vault token used to authenticate towards
 	// any Vault server.
 	vaultToken string
+	// vaultK8sAuth obtains an OpenBao/Vault token for the Vault server
+	// at the given address using the Kubernetes auth method, by exchanging a
+	// token of the decryption ServiceAccount. It is only set when no static
+	// vaultToken was imported and a decryption ServiceAccount is resolvable.
+	vaultK8sAuth func(ctx context.Context, vaultAddress string) (string, error)
+	// vaultConfigMap is the NamespacedName of a ConfigMap mapping
+	// Vault/OpenBao addresses to the login path to use for each, used by
+	// vaultK8sAuth. It also acts as an allowlist of trusted Vault servers.
+	// When nil, Vault ServiceAccount-token authentication is disabled.
+	vaultConfigMap *types.NamespacedName
 	// awsCredentialsProvider is the AWS credentials provider object used to authenticate
 	// towards any AWS KMS.
 	awsCredentialsProvider func(region string) awssdk.CredentialsProvider
@@ -307,65 +331,199 @@ func (d *Decryptor) ImportKeys(ctx context.Context) error {
 	return nil
 }
 
-// SetAuthOptions sets the authentication options for secret-less authentication
-// with cloud providers.
-func (d *Decryptor) SetAuthOptions(ctx context.Context) {
+// SetAuthOptions configures secret-less authentication for SOPS decryption.
+// The decryption ServiceAccount and the authentication specs are resolved
+// lazily, only when a cloud KMS or Vault backend is actually used.
+func (d *Decryptor) SetAuthOptions(ctx context.Context) error {
+	if d.cueExport.Spec.Decryption == nil ||
+		d.cueExport.Spec.Decryption.Provider != DecryptionProviderSOPS {
+		return nil
+	}
+
+	if d.awsCredentialsProvider == nil {
+		d.awsCredentialsProvider = d.newAWSCredentialsProvider(ctx)
+	}
+
+	if d.azureTokenCredential == nil {
+		d.azureTokenCredential = &lazyAzureTokenCredential{d: d, ctx: ctx}
+	}
+
+	if d.gcpTokenSource == nil {
+		d.gcpTokenSource = &lazyGCPTokenSource{d: d, ctx: ctx}
+	}
+
+	if d.vaultToken == "" && (d.vaultConfigMap != nil || d.decryptionServiceAccountName() != "") {
+		d.vaultK8sAuth = d.newLazyVaultK8sAuthFunc()
+	}
+	return nil
+}
+
+// decryptionServiceAccountName returns the configured decryption ServiceAccount
+// name, falling back to the controller default.
+func (d *Decryptor) decryptionServiceAccountName() string {
 	if d.cueExport.Spec.Decryption == nil {
-		return
+		return ""
 	}
+	if name := d.cueExport.Spec.Decryption.ServiceAccountName; name != "" {
+		return name
+	}
+	return d.defaultServiceAccount
+}
 
-	switch d.cueExport.Spec.Decryption.Provider {
-	case DecryptionProviderSOPS:
-		opts := []auth.Option{
-			auth.WithClient(d.client),
-		}
-
-		saName := d.cueExport.Spec.Decryption.ServiceAccountName
+// getServiceAccount resolves the decryption ServiceAccount lazily. It returns
+// nil when neither the Kustomization nor the controller configures one.
+func (d *Decryptor) getServiceAccount(ctx context.Context) (*corev1.ServiceAccount, error) {
+	d.serviceAccountOnce.Do(func() {
+		saName := d.decryptionServiceAccountName()
 		if saName == "" {
-			saName = auth.GetDefaultDecryptionServiceAccount()
+			return
 		}
-		if saName != "" {
-			opts = append(opts, auth.WithServiceAccountName(saName))
-			opts = append(opts, auth.WithServiceAccountNamespace(d.cueExport.GetNamespace()))
+		sa := &corev1.ServiceAccount{}
+		saRef := types.NamespacedName{Namespace: d.cueExport.GetNamespace(), Name: saName}
+		if err := d.client.Get(ctx, saRef, sa); err != nil {
+			d.serviceAccountErr = fmt.Errorf("failed to get decryption service account '%s': %w", saRef, err)
+			return
 		}
+		d.serviceAccount = sa
+	})
+	return d.serviceAccount, d.serviceAccountErr
+}
 
-		involvedObject := cache.InvolvedObject{
-			Kind:      cuev1.CueExportKind,
-			Name:      d.cueExport.GetName(),
-			Namespace: d.cueExport.GetNamespace(),
-		}
-
-		if d.awsCredentialsProvider == nil {
-			awsOpts := slices.Clone(opts)
-			if d.tokenCache != nil {
-				involvedObject.Operation = cuev1.MetricDecryptWithAWS
-				awsOpts = append(awsOpts, auth.WithCache(*d.tokenCache, involvedObject))
-			}
-			d.awsCredentialsProvider = func(region string) awssdk.CredentialsProvider {
-				awsOptsWithRegion := slices.Clone(awsOpts)
-				awsOptsWithRegion = append(awsOptsWithRegion, auth.WithSTSRegion(region))
-				return aws.NewCredentialsProvider(ctx, awsOptsWithRegion...)
-			}
-		}
-
-		if d.azureTokenCredential == nil {
-			azureOpts := slices.Clone(opts)
-			if d.tokenCache != nil {
-				involvedObject.Operation = cuev1.MetricDecryptWithAzure
-				azureOpts = append(azureOpts, auth.WithCache(*d.tokenCache, involvedObject))
-			}
-			d.azureTokenCredential = azure.NewTokenCredential(ctx, azureOpts...)
-		}
-
-		if d.gcpTokenSource == nil {
-			gcpOpts := slices.Clone(opts)
-			if d.tokenCache != nil {
-				involvedObject.Operation = cuev1.MetricDecryptWithGCP
-				gcpOpts = append(gcpOpts, auth.WithCache(*d.tokenCache, involvedObject))
-			}
-			d.gcpTokenSource = gcp.NewTokenSource(ctx, gcpOpts...)
-		}
+// buildDecryptionSpec builds the decryption specification from the
+// ServiceAccount annotations, if any, for the given service provider. An empty
+// provider builds only the provider-agnostic spec.
+func (d *Decryptor) buildDecryptionSpec(sa *corev1.ServiceAccount, provider string) (*cryptov1.Spec, error) {
+	buildOpts := []cryptov1.Option{}
+	if sa != nil {
+		buildOpts = append(buildOpts, cryptov1.WithAnnotations(sa.Annotations))
 	}
+	if provider != "" {
+		buildOpts = append(buildOpts, cryptov1.WithServiceProvider(provider))
+	}
+	if d.vaultConfigMap != nil {
+		buildOpts = append(buildOpts, cryptov1.WithSOPSVaultConfigMap())
+	}
+	return cryptov1.BuildSpec(buildOpts...)
+}
+
+// decryptionAuthOptions builds the base auth options for decryption.
+func (d *Decryptor) decryptionAuthOptions(sa *corev1.ServiceAccount, spec *cryptov1.Spec) []auth.Option {
+	opts := []auth.Option{
+		auth.WithClient(d.client),
+		auth.WithObject(cuev1.GroupVersion.Group, cuev1.CueExportKind, d.cueExport),
+	}
+	if sa != nil {
+		opts = append(opts, auth.WithServiceAccountName(sa.Name))
+	}
+	if spec != nil {
+		opts = append(opts, auth.OptionsFromSpec(spec.Auth)...)
+	}
+	if d.spiffeBroker != nil {
+		opts = append(opts, auth.WithSPIFFEBrokerAPI(d.spiffeBroker))
+	}
+	return opts
+}
+
+// newAWSCredentialsProvider returns a lazy factory for AWS credentials used for
+// decryption. The AWS service-provider spec is validated and the underlying
+// provider is created only when an AWS KMS key is processed.
+func (d *Decryptor) newAWSCredentialsProvider(ctx context.Context) func(region string) awssdk.CredentialsProvider {
+	return func(region string) awssdk.CredentialsProvider {
+		sa, err := d.getServiceAccount(ctx)
+		if err != nil {
+			return awssdk.CredentialsProviderFunc(func(context.Context) (awssdk.Credentials, error) {
+				return awssdk.Credentials{}, err
+			})
+		}
+		spec, err := d.buildDecryptionSpec(sa, cryptov1.ProviderAWS)
+		if err != nil {
+			return awssdk.CredentialsProviderFunc(func(context.Context) (awssdk.Credentials, error) {
+				return awssdk.Credentials{}, err
+			})
+		}
+		opts := d.decryptionAuthOptions(sa, spec)
+		opts = append(opts, auth.WithAWSRegion(region))
+		if d.tokenCache != nil {
+			opts = append(opts,
+				auth.WithCache(*d.tokenCache),
+				auth.WithCacheOperation(cuev1.MetricDecryptWithAWS))
+		}
+		return aws.NewCredentialsProvider(ctx, opts...)
+	}
+}
+
+// lazyAzureTokenCredential defers validation of the Azure service provider
+// configuration and creation of the underlying credential until Azure Key
+// Vault is actually used.
+type lazyAzureTokenCredential struct {
+	d    *Decryptor
+	ctx  context.Context
+	once sync.Once
+	cred azcore.TokenCredential
+	err  error
+}
+
+func (c *lazyAzureTokenCredential) GetToken(ctx context.Context, opts policy.TokenRequestOptions) (azcore.AccessToken, error) {
+	c.once.Do(func() {
+		sa, err := c.d.getServiceAccount(c.ctx)
+		if err != nil {
+			c.err = err
+			return
+		}
+		spec, err := c.d.buildDecryptionSpec(sa, cryptov1.ProviderAzure)
+		if err != nil {
+			c.err = err
+			return
+		}
+		authOpts := c.d.decryptionAuthOptions(sa, spec)
+		if c.d.tokenCache != nil {
+			authOpts = append(authOpts,
+				auth.WithCache(*c.d.tokenCache),
+				auth.WithCacheOperation(cuev1.MetricDecryptWithAzure))
+		}
+		c.cred = azure.NewTokenCredential(c.ctx, authOpts...)
+	})
+	if c.err != nil {
+		return azcore.AccessToken{}, c.err
+	}
+	return c.cred.GetToken(ctx, opts)
+}
+
+// lazyGCPTokenSource defers validation of the GCP service provider
+// configuration and creation of the underlying token source until GCP KMS is
+// actually used.
+type lazyGCPTokenSource struct {
+	d    *Decryptor
+	ctx  context.Context
+	once sync.Once
+	ts   oauth2.TokenSource
+	err  error
+}
+
+func (s *lazyGCPTokenSource) Token() (*oauth2.Token, error) {
+	s.once.Do(func() {
+		sa, err := s.d.getServiceAccount(s.ctx)
+		if err != nil {
+			s.err = err
+			return
+		}
+		spec, err := s.d.buildDecryptionSpec(sa, cryptov1.ProviderGCP)
+		if err != nil {
+			s.err = err
+			return
+		}
+		authOpts := s.d.decryptionAuthOptions(sa, spec)
+		if s.d.tokenCache != nil {
+			authOpts = append(authOpts,
+				auth.WithCache(*s.d.tokenCache),
+				auth.WithCacheOperation(cuev1.MetricDecryptWithGCP))
+		}
+		s.ts = gcp.NewTokenSource(s.ctx, authOpts...)
+	})
+	if s.err != nil {
+		return nil, s.err
+	}
+	return s.ts.Token()
 }
 
 // SopsDecryptWithFormat attempts to load a SOPS encrypted file using the store
@@ -395,6 +553,23 @@ func (d *Decryptor) SopsDecryptWithFormat(data []byte, inputFormat, outputFormat
 	}
 
 	cipher := aes.NewCipher()
+
+	// Comments are lost when the data is JSON (e.g. a resource after the
+	// kustomize build), so SOPS can't tell which values were encrypted based
+	// on the comment regexes. Decrypt the values that carry the SOPS envelope.
+	if inputFormat == formats.Json &&
+		(tree.Metadata.EncryptedCommentRegex != "" || tree.Metadata.UnencryptedCommentRegex != "") {
+		if d.checkSopsMac {
+			return nil, fmt.Errorf("failed to verify sops data integrity: not supported for data encrypted with comment regexes")
+		}
+		for _, branch := range tree.Branches {
+			if err := decryptEnvelopedValues(branch, nil, metadataKey, cipher); err != nil {
+				return nil, sopsUserErr("error decrypting sops tree", err)
+			}
+		}
+		return emitPlainFile(tree.Branches, inputFormat, outputFormat)
+	}
+
 	mac, err := safeDecrypt(tree.Decrypt(metadataKey, cipher))
 	if err != nil {
 		return nil, sopsUserErr("error decrypting sops tree", err)
@@ -422,13 +597,68 @@ func (d *Decryptor) SopsDecryptWithFormat(data []byte, inputFormat, outputFormat
 		}
 	}
 
+	return emitPlainFile(tree.Branches, inputFormat, outputFormat)
+}
+
+// emitPlainFile emits the decrypted tree branches in the output format.
+func emitPlainFile(branches sops.TreeBranches, inputFormat, outputFormat formats.Format) ([]byte, error) {
 	outputStore := common.StoreForFormat(outputFormat, config.NewStoresConfig())
-	out, err := outputStore.EmitPlainFile(tree.Branches)
+	out, err := outputStore.EmitPlainFile(branches)
 	if err != nil {
 		return nil, sopsUserErr(fmt.Sprintf("failed to emit encrypted %s file as decrypted %s",
 			sopsFormatToString[inputFormat], sopsFormatToString[outputFormat]), err)
 	}
-	return out, err
+	return out, nil
+}
+
+// sopsEnvelopePrefix is the prefix of values encrypted by SOPS.
+const sopsEnvelopePrefix = "ENC[AES256_GCM,"
+
+// decryptEnvelopedValues walks the tree branch and decrypts in place the
+// string values in the SOPS envelope format, leaving the other values as is.
+// The key path is used as additional data, mirroring sops.Tree.Decrypt.
+func decryptEnvelopedValues(branch sops.TreeBranch, path []string, key []byte, cipher sops.Cipher) error {
+	for i, item := range branch {
+		k, ok := item.Key.(string)
+		if !ok {
+			continue
+		}
+		v, err := decryptEnvelopedValue(item.Value, append(slices.Clone(path), k), key, cipher)
+		if err != nil {
+			return err
+		}
+		branch[i].Value = v
+	}
+	return nil
+}
+
+// decryptEnvelopedValue decrypts the value if it is in the SOPS envelope
+// format, or walks it if it is a branch or a slice.
+func decryptEnvelopedValue(in any, path []string, key []byte, cipher sops.Cipher) (any, error) {
+	switch v := in.(type) {
+	case string:
+		if !strings.HasPrefix(v, sopsEnvelopePrefix) {
+			return v, nil
+		}
+		out, err := safeDecrypt(cipher.Decrypt(v, key, strings.Join(path, ":")+":"))
+		if err != nil {
+			return nil, fmt.Errorf("could not decrypt value at '%s': %w", strings.Join(path, "."), err)
+		}
+		return out, nil
+	case sops.TreeBranch:
+		return v, decryptEnvelopedValues(v, path, key, cipher)
+	case []any:
+		for i := range v {
+			out, err := decryptEnvelopedValue(v[i], path, key, cipher)
+			if err != nil {
+				return nil, err
+			}
+			v[i] = out
+		}
+		return v, nil
+	default:
+		return v, nil
+	}
 }
 
 // DecryptSources attempts to decrypt all types.SecretArgs FileSources and
@@ -442,12 +672,14 @@ func (d *Decryptor) DecryptSources(path string) error {
 		return nil
 	}
 
-	return filepath.WalkDir(path, func(path string, entry fs.DirEntry, err error) error {
-		format := formatForPath(path)
+	return filepath.WalkDir(path, func(p string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		format := formatForPath(p)
 		if !entry.IsDir() && entry.Type().IsRegular() {
-			err = d.sopsDecryptFile(path, format, format)
-			if err != nil {
-				return fmt.Errorf("failed to decrypt %s: %w", path, err)
+			if err := d.sopsDecryptFile(p, format, format); err != nil {
+				return fmt.Errorf("failed to decrypt %s: %w", p, err)
 			}
 		}
 		return nil
@@ -469,6 +701,9 @@ func (d *Decryptor) sopsDecryptFile(path string, inputFormat, outputFormat forma
 		return err
 	}
 
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("cannot decrypt irregular file as it has file mode type bits set")
+	}
 	if fileSize := fi.Size(); d.maxFileSize > 0 && fileSize > d.maxFileSize {
 		return fmt.Errorf("cannot decrypt file with size (%d bytes) exceeding limit (%d)", fileSize, d.maxFileSize)
 	}
@@ -494,6 +729,46 @@ func (d *Decryptor) sopsDecryptFile(path string, inputFormat, outputFormat forma
 	return nil
 }
 
+// sopsEncryptWithFormat attempts to load a plain file using the store
+// for the input format, gathers the data key for it from the key service,
+// and then encrypt the file data with the retrieved data key.
+// It returns the encrypted bytes in the provided output format, or an error.
+func (d *Decryptor) sopsEncryptWithFormat(metadata sops.Metadata, data []byte, inputFormat, outputFormat formats.Format) ([]byte, error) {
+	store := common.StoreForFormat(inputFormat, config.NewStoresConfig())
+
+	branches, err := store.LoadPlainFile(data)
+	if err != nil {
+		return nil, err
+	}
+
+	tree := sops.Tree{
+		Branches: branches,
+		Metadata: metadata,
+	}
+	dataKey, errs := tree.GenerateDataKeyWithKeyServices(d.keyServiceServer())
+	if len(errs) > 0 {
+		return nil, sopsUserErr("could not generate data key", fmt.Errorf("%s", errs))
+	}
+
+	cipher := aes.NewCipher()
+	unencryptedMac, err := tree.Encrypt(dataKey, cipher)
+	if err != nil {
+		return nil, sopsUserErr("error encrypting sops tree", err)
+	}
+	tree.Metadata.LastModified = time.Now().UTC()
+	tree.Metadata.MessageAuthenticationCode, err = cipher.Encrypt(unencryptedMac, dataKey, tree.Metadata.LastModified.Format(time.RFC3339))
+	if err != nil {
+		return nil, sopsUserErr("cannot encrypt sops data tree", err)
+	}
+
+	outStore := common.StoreForFormat(outputFormat, config.NewStoresConfig())
+	out, err := outStore.EmitEncryptedFile(tree)
+	if err != nil {
+		return nil, sopsUserErr("failed to emit sops encrypted file", err)
+	}
+	return out, nil
+}
+
 // keyServiceServer returns the SOPS (local) key service clients used to serve
 // decryption requests. loadKeyServiceServer() is only configured on the first
 // call.
@@ -511,6 +786,7 @@ func (d *Decryptor) loadKeyServiceServer() {
 	serverOpts := []intkeyservice.ServerOption{
 		intkeyservice.WithGnuPGHome(d.gnuPGHome),
 		intkeyservice.WithVaultToken(d.vaultToken),
+		intkeyservice.WithVaultK8sAuth{TokenFunc: d.vaultK8sAuth},
 		intkeyservice.WithAgeIdentities(d.ageIdentities),
 		intkeyservice.WithAWSCredentialsProvider{CredentialsProvider: d.awsCredentialsProvider},
 		intkeyservice.WithAzureTokenCredential{TokenCredential: d.azureTokenCredential},
@@ -536,6 +812,15 @@ func formatForPath(path string) formats.Format {
 	}
 }
 
+func detectFormatFromMarkerBytes(b []byte) formats.Format {
+	for k, v := range sopsFormatToMarkerBytes {
+		if bytes.Contains(b, v) {
+			return k
+		}
+	}
+	return unsupportedFormat
+}
+
 // safeDecrypt redacts secret values in sops error messages.
 func safeDecrypt[T any](mac T, err error) (T, error) {
 	const (
@@ -547,18 +832,27 @@ func safeDecrypt[T any](mac T, err error) (T, error) {
 		return mac, nil
 	}
 
-	var buf strings.Builder
-
-	e := err.Error()
-	prefIdx := strings.Index(e, prefix)
-	suffIdx := strings.Index(e, suffix)
-
 	var zero T
-	if prefIdx == -1 || suffIdx == -1 {
+	e := err.Error()
+
+	// SOPS converts the decrypted value to the data type found in the
+	// encrypted value, which is not authenticated. The conversion errors
+	// of strconv and time contain the decrypted value.
+	for _, marker := range []string{"strconv.", "parsing time "} {
+		if before, _, ok := strings.Cut(e, marker); ok {
+			return zero, errors.New(before + "failed to convert the decrypted value to its data type: <redacted>")
+		}
+	}
+
+	var buf strings.Builder
+	before, _, ok := strings.Cut(e, prefix)
+	found0 := strings.Contains(e, suffix)
+
+	if !ok || !found0 {
 		return zero, err
 	}
 
-	buf.WriteString(e[:prefIdx])
+	buf.WriteString(before)
 	buf.WriteString(prefix)
 	buf.WriteString("<redacted>")
 	buf.WriteString(suffix)

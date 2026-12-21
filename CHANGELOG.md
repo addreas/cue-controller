@@ -2,6 +2,381 @@
 
 All notable changes to this project are documented in this file.
 
+## 1.10.3
+
+**Release date:** 2026-12-10
+
+This patch release applies `storage.k8s.io/CSIDriver` objects in the first
+apply stage, together with CRDs, Namespaces and ClusterRoles, instead of
+applying them with the rest of the resources and waiting for the workloads
+that use the driver. This lets a Kustomization install a CSI driver and the
+workloads that mount its volumes in the same revision without those workloads
+being rejected for a missing driver, for example when installing the official
+SPIRE Helm chart on OpenShift.
+
+Fixes:
+- Update fluxcd/pkg dependencies
+  [#1822](https://github.com/fluxcd/kustomize-controller/pull/1822)
+
+## 1.10.2
+
+**Release date:** 2026-11-20
+
+This patch release fixes the decryption ServiceAccount being resolved eagerly for
+every SOPS-encrypted Kustomization, even when only Age or PGP keys are used. The
+default `--default-decryption-service-account` is now resolved lazily, only when
+a cloud KMS or Vault backend is actually used, so a missing default ServiceAccount
+no longer fails those Kustomizations. It also deletes the
+`gotk_reconcile_duration_seconds` series of objects that no longer exist instead
+of leaking them until the controller restarts, and fixes the credentials cache
+key to include the credential username and the GCP workload identity provider so
+changes to them take effect on the next reconcile.
+
+Fixes:
+- Delete duration metric when object is gone
+  [#1812](https://github.com/fluxcd/kustomize-controller/pull/1812)
+- Fix resolving the default ServiceAccount for providers that don't use it
+  [#1811](https://github.com/fluxcd/kustomize-controller/pull/1811)
+- Update fluxcd/pkg dependencies
+  [#1802](https://github.com/fluxcd/kustomize-controller/pull/1802)
+
+Improvements:
+- Remove leftover object-level workload identity log message
+  [#1810](https://github.com/fluxcd/kustomize-controller/pull/1810)
+- Update fluxcd/pkg dependencies
+  [#1805](https://github.com/fluxcd/kustomize-controller/pull/1805)
+
+## 1.10.1
+
+**Release date:** 2026-10-25
+
+This patch release changes how the controller reacts when a downloaded artifact
+does not match the digest advertised in the source status. Instead of leaving
+the Kustomization failed until the next retry interval, the controller now marks
+it as not ready with `ArtifactFailed` and requeues after `--requeue-dependency`
+(default 30s), matching the behavior it already had for a missing artifact.
+
+Fixes:
+- Requeue on artifact digest mismatch
+  [#1793](https://github.com/fluxcd/kustomize-controller/pull/1793)
+- Update fluxcd/pkg dependencies
+  [#1790](https://github.com/fluxcd/kustomize-controller/pull/1790)
+
+## 1.10.0
+
+**Release date:** 2026-10-24
+
+This minor release graduates object-level workload identity, now renamed to
+object identity, introduces SPIFFE mTLS between the controllers, and adds SOPS
+decryption support for files encrypted with comment regexes.
+
+### Object Identity
+
+Object-level workload identity is now generally available and renamed to object
+identity. Workload identity refers exclusively to identities assigned to Flux
+controllers, while object identity refers to identities assigned to Flux
+objects. The `ObjectLevelWorkloadIdentity` feature gate is retired and the
+feature is always enabled.
+
+Two credential providers can now supply the credential: `kubernetes`, which
+uses the Kubernetes TokenRequest API and was already available, and `spiffe`,
+which fetches a JWT-SVID from the SPIFFE Broker API. The provider is configured
+on the ServiceAccount with `credential.auth.fluxcd.io/provider`, independently
+of the service provider in `.spec.provider`.
+
+See the [object identity documentation](https://fluxcd.io/flux/integrations/object-identity/)
+for the annotation reference.
+
+### Inter-Controller mTLS
+
+This release introduces SPIFFE mTLS for inter-controller communication. Flux
+controllers authenticate each other with X.509-SVIDs, and each traffic type is
+enabled independently by configuring the SPIFFE Workload API socket and the
+SPIFFE IDs that the controller authorizes. See the
+[inter-controller mTLS documentation](https://fluxcd.io/flux/installation/configuration/intercontroller-mtls/)
+for the controller flags and an example configuration.
+
+### Kustomization
+
+A new `--override-manager-before-dry-run` flag reclaims field ownership from
+the named managers before the server-side apply dry-run, so an object wedged
+by a stale or foreign manager that co-owns a required field can be reconciled
+without manually editing its `managedFields`.
+
+Remote cluster authentication with `.spec.kubeConfig.configMapRef` is now part
+of object identity: the ServiceAccount named in the referenced ConfigMap can use
+the `kubernetes` or `spiffe` credential provider through its annotations. The
+legacy `audiences` key must be replaced with `credential.auth.fluxcd.io/audiences`
+when using the annotations.
+
+#### SOPS
+
+Resources encrypted with SOPS `encrypted_comment_regex` or
+`unencrypted_comment_regex` are now decrypted correctly, even though the
+kustomize build drops the YAML comments that SOPS relies on.
+
+OpenBao/Vault authentication can be configured with the
+`transit-engine.auth.fluxcd.io/login-path` and
+`transit-engine.auth.fluxcd.io/role` annotations, replacing the
+`--sops-vault-configmap` flag, and can use either the `kubernetes` or `spiffe`
+credential provider.
+
+### General updates
+
+The controller is built with Kubernetes 1.37 and Go 1.27.
+
+Fixes:
+- Reject incomplete Azure Key Vault authentication configuration
+  [#1670](https://github.com/fluxcd/kustomize-controller/pull/1670)
+- Redact decrypted values from type conversion errors
+  [#1782](https://github.com/fluxcd/kustomize-controller/pull/1782)
+
+Improvements:
+- Add the `--override-manager-before-dry-run` flag
+  [#1747](https://github.com/fluxcd/kustomize-controller/pull/1747)
+- Decrypt resources encrypted with SOPS comment regexes
+  [#1782](https://github.com/fluxcd/kustomize-controller/pull/1782)
+- Add SPIFFE mTLS for the artifact fetcher and event recorder
+  [#1779](https://github.com/fluxcd/kustomize-controller/pull/1779)
+- Add the `spiffe` credential provider and SPIFFE Broker API
+  [#1781](https://github.com/fluxcd/kustomize-controller/pull/1781)
+- Retire the `ObjectLevelWorkloadIdentity` feature gate
+  [#1781](https://github.com/fluxcd/kustomize-controller/pull/1781)
+- Update to Kubernetes 1.37 and Go 1.27
+  [#1749](https://github.com/fluxcd/kustomize-controller/pull/1749)
+  [#1771](https://github.com/fluxcd/kustomize-controller/pull/1771)
+- Various dependency updates
+  [#1765](https://github.com/fluxcd/kustomize-controller/pull/1765)
+  [#1783](https://github.com/fluxcd/kustomize-controller/pull/1783)
+
+## 1.9.6
+
+**Release date:** 2026-10-01
+
+This patch release extends the SOPS decryption error redaction to
+`spec.postBuild.substituteFrom` values: when a substituted value is echoed back in
+a Kubernetes API validation error, it is now masked out of the Kustomization status
+conditions and events instead of leaking into them. It also adds the opt-in
+`DisableCommitStatusEvent` feature gate, which lets users disable the reconciliation
+success event that notification-controller turns into a Git commit status update.
+
+Fixes:
+- Extend SOPS redaction to postBuild substitutions
+  [#1741](https://github.com/fluxcd/kustomize-controller/pull/1741)
+- Update fluxcd/pkg dependencies
+  [#1761](https://github.com/fluxcd/kustomize-controller/pull/1761)
+
+Improvements:
+- Add feature gate to disable commit status event
+  [#1755](https://github.com/fluxcd/kustomize-controller/pull/1755)
+- docs: Add reference to flux-schema
+  [#1738](https://github.com/fluxcd/kustomize-controller/pull/1738)
+
+## 1.9.5
+
+**Release date:** 2026-08-31
+
+This patch release stops the controller from leaving behind the temporary
+directories of a previous process that exited without running its cleanup, and
+fixes a crash in post-build substitution: a substring expression with a negative
+length, e.g. `${VAR:2:-1}`, panicked instead of counting back from the end of
+the string like Bash does. In addition, the kubeconfigs read from
+`.spec.kubeConfig` Secrets are now required to be self-contained: credentials
+and certificates must be embedded inline (`token`, `client-certificate-data`,
+`client-key-data`, `certificate-authority-data`), and entries referencing files
+on the local filesystem are rejected. The fluxcd/pkg updates also bring
+Kubernetes to 1.36.4.
+
+Fixes:
+- fix: purge tmp dirs at startup
+  [#1730](https://github.com/fluxcd/kustomize-controller/pull/1730)
+- Update fluxcd/pkg dependencies
+  [#1727](https://github.com/fluxcd/kustomize-controller/pull/1727)
+  [#1728](https://github.com/fluxcd/kustomize-controller/pull/1728)
+
+## 1.9.4
+
+**Release date:** 2026-07-23
+
+This patch release fixes a `spec.images` entry that sets only some of the
+image fields discarding the remaining fields already declared for the same
+image in the `kustomization.yaml` at `spec.path`, e.g. overriding only
+`newName` produced an untagged image reference.
+
+Fixes:
+- Update fluxcd/pkg dependencies
+  [#1714](https://github.com/fluxcd/kustomize-controller/pull/1714)
+
+## 1.9.3
+
+**Release date:** 2026-07-13
+
+This patch release fixes a regression introduced in v1.9.2 where a Kustomization
+with `openapi.path` pointing to a URL failed to reconcile with
+`failed to read OpenAPI schema`.
+
+Fixes:
+- Update fluxcd/pkg dependencies
+  [#1703](https://github.com/fluxcd/kustomize-controller/pull/1703)
+
+## 1.9.2
+
+**Release date:** 2026-07-07
+
+This patch release fixes three bugs. Flux variable substitution is now disabled
+on the Kustomization CRD by annotating it with
+`kustomize.toolkit.fluxcd.io/substitute: disabled`, preventing post-build
+substitution from corrupting the CRD schema when it contains `${...}` sequences.
+The SOPS dependency was updated to fix decryption of `.ini` files. Finally, the
+fluxcd/pkg dependencies were updated to fix a dry-run error where applying a
+resource with a strategic merge patch could fail with `<resource> is invalid`.
+
+Fixes:
+- Fix CRD going through variable substitution
+  [#1694](https://github.com/fluxcd/kustomize-controller/pull/1694)
+- Update SOPS dependency to fix `.ini` file decryption
+  [#1699](https://github.com/fluxcd/kustomize-controller/pull/1699)
+- Update fluxcd/pkg dependencies
+  [#1697](https://github.com/fluxcd/kustomize-controller/pull/1697)
+
+## 1.9.1
+
+**Release date:** 2026-06-30
+
+This patch release updates Kubernetes to 1.36.2 and the fluxcd/pkg dependencies,
+adds kubectl categories to the Kustomization CRD and documents the controller's
+command-line options.
+
+Improvements:
+- Add categories to the Kustomization CRD
+  [#1682](https://github.com/fluxcd/kustomize-controller/pull/1682)
+- Document controller options
+  [#1685](https://github.com/fluxcd/kustomize-controller/pull/1685)
+- Update fluxcd/pkg dependencies
+  [#1683](https://github.com/fluxcd/kustomize-controller/pull/1683)
+
+## 1.9.0
+
+**Release date:** 2026-06-17
+
+This minor release comes with new features for post-build variable substitution,
+drift detection, SOPS decryption and Kustomize build metadata, along with various
+bug fixes and dependency updates.
+
+### Kustomization
+
+Post-build substitutions are now stricter by default: the controller fails the
+reconciliation when a variable without a default value is referenced in the
+manifests but is missing from the input vars. This behavior is controlled by the
+`StrictPostBuildSubstitutions` feature gate, which is now enabled by default and
+can be opted out of. In addition, a new `.spec.postBuild.substituteStrategy: Always`
+option was introduced to always perform substitutions even when no variables are
+defined, which is useful when the substitution expressions all carry defaults
+(e.g. `${var:=default}`).
+
+Drift detection can now be fine-tuned with ignore rules. The new `.spec.ignore`
+field accepts a list of rules selecting JSON pointer paths (optionally scoped to
+specific targets) to exclude from both drift detection and the apply process.
+
+A new `.spec.buildMetadata` field allows enabling Kustomize build metadata
+annotations per Kustomization, supporting the `originAnnotations` and
+`transformerAnnotations` options.
+
+The controller now keeps resources that failed to be pruned in the
+`.status.inventory`, ensuring they remain tracked and can be retried on the next
+reconciliation instead of becoming untracked orphans.
+
+#### SOPS decryption
+
+SOPS decryption now supports generic Kubernetes workload identity for the
+OpenBao/Vault transit engine, allowing the controller to authenticate to OpenBao
+by exchanging a Kubernetes ServiceAccount token for a short-lived OpenBao token
+through a JWT-backed auth method, instead of using a static token. This is purely
+additive and non-breaking: the existing `sops.vault-token` Secret and `VAULT_TOKEN`
+environment variable paths are unchanged and take precedence.
+
+Age and SOPS have also been updated to support Age hybrid post-quantum encryption.
+
+### General updates
+
+In addition, the Kubernetes dependencies have been updated to v1.36, the controller
+is now built with Go 1.26 and the source-controller API has been upgraded to v1.9.0.
+The shared `DependencyReference` type was migrated to the `apis/meta` package,
+preserving backward compatibility through a type alias.
+
+Fixes:
+- Keep failed-to-prune resources in `.status.inventory`
+  [#1665](https://github.com/fluxcd/kustomize-controller/pull/1665)
+
+Improvements:
+- Enable `StrictPostBuildSubstitutions` by default
+  [#1671](https://github.com/fluxcd/kustomize-controller/pull/1671)
+- Introduce `substituteStrategy: Always`
+  [#1672](https://github.com/fluxcd/kustomize-controller/pull/1672)
+- Add support for drift detection ignore rules
+  [#1627](https://github.com/fluxcd/kustomize-controller/pull/1627)
+- Add `.spec.buildMetadata` optional field to Kustomization API
+  [#1632](https://github.com/fluxcd/kustomize-controller/pull/1632)
+- Introduce generic Kubernetes workload identity for SOPS OpenBao/Vault
+  [#1659](https://github.com/fluxcd/kustomize-controller/pull/1659)
+- Update Age and SOPS for Age post-quantum cypher
+  [#1601](https://github.com/fluxcd/kustomize-controller/pull/1601)
+- Migrate `DependencyReference` to shared `apis/meta` type
+  [#1656](https://github.com/fluxcd/kustomize-controller/pull/1656)
+- Update to Kubernetes 1.36 and Go 1.26
+  [#1660](https://github.com/fluxcd/kustomize-controller/pull/1660)
+- Upgrade source-controller API to v1.9.0
+  [#1674](https://github.com/fluxcd/kustomize-controller/pull/1674)
+- Various dependency updates
+  [#1661](https://github.com/fluxcd/kustomize-controller/pull/1661)
+  [#1662](https://github.com/fluxcd/kustomize-controller/pull/1662)
+  [#1666](https://github.com/fluxcd/kustomize-controller/pull/1666)
+  [#1667](https://github.com/fluxcd/kustomize-controller/pull/1667)
+  [#1668](https://github.com/fluxcd/kustomize-controller/pull/1668)
+  [#1669](https://github.com/fluxcd/kustomize-controller/pull/1669)
+
+## 1.8.5
+
+**Release date:** 2026-05-12
+
+This patch release fixes a regression in the management of objects annotated
+with `kustomize.toolkit.fluxcd.io/ssa: IfNotPresent` where non-namespaced resources were
+being deleted and recreated on each reconciliation.
+
+Fixes:
+- Fix management of skipped objects
+  [#1651](https://github.com/fluxcd/kustomize-controller/pull/1651)
+
+Improvements:
+- Update fluxcd/pkg dependencies
+  [#1648](https://github.com/fluxcd/kustomize-controller/pull/1648)
+
+## 1.8.4
+
+**Release date:** 2026-04-21
+
+This patch release introduces the `MigrateAPIVersion` feature gate for
+migrating the API version of resources in managed field entries, which
+fixes errors like `dry-run failed: .spec.accessPolicy: field not declared
+in schema`.
+
+Improvements:
+- Introduce support for migrating API version
+  [#1639](https://github.com/fluxcd/kustomize-controller/pull/1639)
+- Update fluxcd/pkg dependencies
+  [#1637](https://github.com/fluxcd/kustomize-controller/pull/1637)
+
+## 1.8.3
+
+**Release date:** 2026-04-07
+
+This patch release fixes a race condition where a cancelled reconciliation
+could leave stale data in the cache, causing Kustomizations to get stuck.
+
+Fixes:
+- Requeue on cancellation to avoid stale cache race condition
+  [#1625](https://github.com/fluxcd/kustomize-controller/pull/1625)
+
 ## 1.8.2
 
 **Release date:** 2026-03-12

@@ -24,7 +24,7 @@ spec:
         fsGroup: 1337
       containers:
       - name: manager
-        image: fluxcd/kustomize-controller
+        image: ghcr.io/addreas/cue-controller
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -48,7 +48,7 @@ spec:
               fieldRef:
                 fieldPath: metadata.namespace
           - name: CUE_CACHE_DIR
-            value: /tmp/cue
+            value: /tmp/cache
         args:
           - --watch-all-namespaces
           - --log-level=info
@@ -64,8 +64,8 @@ spec:
             port: healthz
         resources:
           limits:
-            cpu: 1000m
-            memory: 1Gi
+            cpu: 4000m
+            memory: 2Gi
           requests:
             cpu: 100m
             memory: 64Mi

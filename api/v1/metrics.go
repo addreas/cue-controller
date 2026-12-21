@@ -32,6 +32,10 @@ const (
 	// MetricDecryptWithGCP is the metric name for counting
 	// decryption attempts using GCP KMS.
 	MetricDecryptWithGCP = "decrypt_with_gcp"
+
+	// MetricDecryptWithTransitEngine is the metric name for counting
+	// decryption attempts using OpenBao/Vault's transit engine.
+	MetricDecryptWithTransitEngine = "decrypt_with_transit_engine"
 )
 
 // AllMetrics is the list of all supported cache metrics.
@@ -40,4 +44,5 @@ var AllMetrics = []string{
 	MetricDecryptWithAWS,
 	MetricDecryptWithAzure,
 	MetricDecryptWithGCP,
+	MetricDecryptWithTransitEngine,
 }
