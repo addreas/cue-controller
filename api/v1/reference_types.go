@@ -53,5 +53,5 @@ func (s *CrossNamespaceSourceReference) String() string {
 	return fmt.Sprintf("%s/%s", s.Kind, s.Name)
 }
 
-// DependencyReference defines a Kustomization dependency on another Kustomization resource.
+// DependencyReference defines a CueExport dependency on another CueExport resource.
 type DependencyReference = meta.DependencyReference

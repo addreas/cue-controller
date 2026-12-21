@@ -22,12 +22,15 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"strings"
 	"sync"
 	"time"
 
+	"cuelang.org/go/cue"
+	"cuelang.org/go/cue/cuecontext"
+	"cuelang.org/go/cue/load"
+	"cuelang.org/go/cue/parser"
 	securejoin "github.com/cyphar/filepath-securejoin"
 	celtypes "github.com/google/cel-go/common/types"
 	"github.com/opencontainers/go-digest"
@@ -55,8 +58,6 @@ import (
 	authutils "github.com/fluxcd/pkg/auth/utils"
 	"github.com/fluxcd/pkg/cache"
 	"github.com/fluxcd/pkg/http/fetch"
-	generator "github.com/fluxcd/pkg/kustomize"
-	"github.com/fluxcd/pkg/masktoken"
 	"github.com/fluxcd/pkg/runtime/acl"
 	"github.com/fluxcd/pkg/runtime/cel"
 	runtimeClient "github.com/fluxcd/pkg/runtime/client"
@@ -74,22 +75,22 @@ import (
 	"github.com/fluxcd/pkg/tar"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 
-	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
-	"github.com/fluxcd/kustomize-controller/internal/decryptor"
-	"github.com/fluxcd/kustomize-controller/internal/inventory"
+	cuev1 "github.com/addreas/cue-controller/api/v1"
+	"github.com/addreas/cue-controller/internal/decryptor"
+	"github.com/addreas/cue-controller/internal/inventory"
 )
 
-// +kubebuilder:rbac:groups=kustomize.toolkit.fluxcd.io,resources=kustomizations,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=kustomize.toolkit.fluxcd.io,resources=kustomizations/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=kustomize.toolkit.fluxcd.io,resources=kustomizations/finalizers,verbs=get;create;update;patch;delete
+// +kubebuilder:rbac:groups=cue.toolkit.fluxcd.io,resources=cueexports,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=cue.toolkit.fluxcd.io,resources=cueexports/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=cue.toolkit.fluxcd.io,resources=cueexports/finalizers,verbs=get;create;update;patch;delete
 // +kubebuilder:rbac:groups=source.toolkit.fluxcd.io,resources=buckets;ocirepositories;gitrepositories,verbs=get;list;watch
 // +kubebuilder:rbac:groups=source.toolkit.fluxcd.io,resources=buckets/status;ocirepositories/status;gitrepositories/status,verbs=get
 // +kubebuilder:rbac:groups="",resources=configmaps;secrets;serviceaccounts,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=serviceaccounts/token,verbs=create
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
-// KustomizationReconciler reconciles a Kustomization object
-type KustomizationReconciler struct {
+// CueReconciler reconciles a CueExport object
+type CueReconciler struct {
 	client.Client
 	EventRecorder events.Recorder
 	runtimeCtrl.Metrics
@@ -138,17 +139,17 @@ type KustomizationReconciler struct {
 	StrictSubstitutions        bool
 }
 
-func (r *KustomizationReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, retErr error) {
+func (r *CueReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, retErr error) {
 	log := ctrl.LoggerFrom(ctx)
 	reconcileStart := time.Now()
 
-	obj := &kustomizev1.Kustomization{}
+	obj := &cuev1.CueExport{}
 	if err := r.Get(ctx, req.NamespacedName, obj); err != nil {
 		if apierrors.IsNotFound(err) && r.Metrics.MetricsRecorder != nil {
 			// The deferred recording below is not registered when the object is
 			// already gone, so delete any existing duration series for it.
 			r.Metrics.MetricsRecorder.DeleteDuration(corev1.ObjectReference{
-				Kind:      kustomizev1.KustomizationKind,
+				Kind:      cuev1.CueExportKind,
 				Name:      req.Name,
 				Namespace: req.Namespace,
 			})
@@ -173,7 +174,7 @@ func (r *KustomizationReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// Record Prometheus metrics.
 		r.Metrics.RecordDuration(ctx, obj, reconcileStart)
 
-		// Do not proceed if the Kustomization is suspended
+		// Do not proceed if the CueExport is suspended
 		if obj.Spec.Suspend {
 			return
 		}
@@ -188,9 +189,9 @@ func (r *KustomizationReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			// the Git commit status. Skip it when the feature gate is enabled.
 			if !r.DisableCommitStatusEvent {
 				r.event(obj, artifactSource, obj.Status.LastAppliedRevision, obj.Status.LastAppliedOriginRevision, eventv1.EventSeverityInfo,
-					kustomizev1.ActionReconcile, msg,
+					cuev1.ActionReconcile, msg,
 					map[string]string{
-						kustomizev1.GroupVersion.Group + "/" + eventv1.MetaCommitStatusKey: eventv1.MetaCommitStatusUpdateValue,
+						cuev1.GroupVersion.Group + "/" + eventv1.MetaCommitStatusKey: eventv1.MetaCommitStatusUpdateValue,
 					},
 				)
 			}
@@ -206,8 +207,8 @@ func (r *KustomizationReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// between init and delete.
 	// Note: Finalizers in general can only be added when the deletionTimestamp
 	// is not set.
-	if !controllerutil.ContainsFinalizer(obj, kustomizev1.KustomizationFinalizer) {
-		controllerutil.AddFinalizer(obj, kustomizev1.KustomizationFinalizer)
+	if !controllerutil.ContainsFinalizer(obj, cuev1.CueExportFinalizer) {
+		controllerutil.AddFinalizer(obj, cuev1.CueExportFinalizer)
 		return ctrl.Result{Requeue: true}, nil
 	}
 
@@ -224,7 +225,7 @@ func (r *KustomizationReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		conditions.MarkFalse(obj, meta.ReadyCondition, meta.InvalidCELExpressionReason, "%s", errMsg)
 		conditions.MarkStalled(obj, meta.InvalidCELExpressionReason, "%s", errMsg)
 		obj.Status.ObservedGeneration = obj.Generation
-		r.event(obj, artifactSource, "", "", eventv1.EventSeverityError, kustomizev1.ActionHealthCheck, errMsg, nil)
+		r.event(obj, artifactSource, "", "", eventv1.EventSeverityError, cuev1.ActionHealthCheck, errMsg, nil)
 		return ctrl.Result{}, reconcile.TerminalError(err)
 	}
 
@@ -242,7 +243,7 @@ func (r *KustomizationReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		if acl.IsAccessDenied(err) {
 			conditions.MarkFalse(obj, meta.ReadyCondition, apiacl.AccessDeniedReason, "%s", err)
 			conditions.MarkStalled(obj, apiacl.AccessDeniedReason, "%s", err)
-			r.event(obj, artifactSource, "", "", eventv1.EventSeverityError, kustomizev1.ActionResolveSource, err.Error(), nil)
+			r.event(obj, artifactSource, "", "", eventv1.EventSeverityError, cuev1.ActionResolveSource, err.Error(), nil)
 			return ctrl.Result{}, reconcile.TerminalError(err)
 		}
 
@@ -269,7 +270,7 @@ func (r *KustomizationReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 				conditions.MarkFalse(obj, meta.ReadyCondition, meta.InvalidCELExpressionReason, "%s", errMsg)
 				conditions.MarkStalled(obj, meta.InvalidCELExpressionReason, "%s", errMsg)
 				obj.Status.ObservedGeneration = obj.Generation
-				r.event(obj, artifactSource, revision, originRevision, eventv1.EventSeverityError, kustomizev1.ActionCheckDependencies, errMsg, nil)
+				r.event(obj, artifactSource, revision, originRevision, eventv1.EventSeverityError, cuev1.ActionCheckDependencies, errMsg, nil)
 				return ctrl.Result{}, err
 			}
 
@@ -277,7 +278,7 @@ func (r *KustomizationReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			conditions.MarkFalse(obj, meta.ReadyCondition, meta.DependencyNotReadyReason, "%s", err)
 			msg := fmt.Sprintf("Dependencies do not meet ready condition, retrying in %s", r.DependencyRequeueInterval.String())
 			log.Info(msg)
-			r.event(obj, artifactSource, revision, originRevision, eventv1.EventSeverityInfo, kustomizev1.ActionCheckDependencies, msg, nil)
+			r.event(obj, artifactSource, revision, originRevision, eventv1.EventSeverityInfo, cuev1.ActionCheckDependencies, msg, nil)
 			return ctrl.Result{RequeueAfter: r.DependencyRequeueInterval}, nil
 		}
 		log.Info("All dependencies are ready, proceeding with reconciliation")
@@ -306,7 +307,7 @@ func (r *KustomizationReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			meta.HealthCheckCanceledReason,
 			"New reconciliation triggered by %s/%s/%s", qes.Kind, qes.Namespace, qes.Name)
 		ctrl.LoggerFrom(ctx).Info("New reconciliation triggered, canceling health checks", "trigger", qes)
-		r.event(obj, artifactSource, revision, originRevision, eventv1.EventSeverityInfo, kustomizev1.ActionHealthCheck,
+		r.event(obj, artifactSource, revision, originRevision, eventv1.EventSeverityInfo, cuev1.ActionHealthCheck,
 			fmt.Sprintf("Health checks canceled due to new reconciliation triggered by %s/%s/%s",
 				qes.Kind, qes.Namespace, qes.Name), nil)
 
@@ -324,7 +325,7 @@ func (r *KustomizationReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			obj.GetRetryInterval().String()),
 			"revision",
 			revision)
-		r.event(obj, artifactSource, revision, originRevision, eventv1.EventSeverityError, kustomizev1.ActionReconcile,
+		r.event(obj, artifactSource, revision, originRevision, eventv1.EventSeverityError, cuev1.ActionReconcile,
 			reconcileErr.Error(), nil)
 		return ctrl.Result{RequeueAfter: obj.GetRetryInterval()}, nil
 	}
@@ -333,9 +334,9 @@ func (r *KustomizationReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	return ctrl.Result{RequeueAfter: jitter.JitteredIntervalDuration(obj.GetRequeueAfter())}, nil
 }
 
-func (r *KustomizationReconciler) reconcile(
+func (r *CueReconciler) reconcile(
 	ctx context.Context,
-	obj *kustomizev1.Kustomization,
+	obj *cuev1.CueExport,
 	src sourcev1.Source,
 	patcher *patch.SerialPatcher,
 	statusReader func(apimeta.RESTMapper) engine.StatusReader) error {
@@ -395,17 +396,30 @@ func (r *KustomizationReconciler) reconcile(
 		return err
 	}
 
-	// check build path exists
-	dirPath, err := securejoin.SecureJoin(tmpDir, obj.Spec.Path)
+	moduleRootPath, err := securejoin.SecureJoin(tmpDir, obj.Spec.Root)
 	if err != nil {
-		conditions.MarkFalse(obj, meta.ReadyCondition, meta.ArtifactFailedReason, "%s", err)
+		conditions.MarkFalse(obj, meta.ReadyCondition, meta.ArtifactFailedReason, "%s", err.Error())
 		return err
 	}
 
-	if _, err := os.Stat(dirPath); err != nil {
-		err = fmt.Errorf("kustomization path not found: %w", err)
-		conditions.MarkFalse(obj, meta.ReadyCondition, meta.ArtifactFailedReason, "%s", err)
-		return err
+	if _, err := os.Stat(moduleRootPath); err != nil {
+		err = fmt.Errorf("root path not found: %w", err)
+		conditions.MarkFalse(obj, meta.ReadyCondition, meta.ArtifactFailedReason, "%s", err.Error())
+	}
+
+	// check build path exists
+	for _, p := range obj.Spec.Paths {
+		pp, err := securejoin.SecureJoin(tmpDir, p)
+		if err != nil {
+			conditions.MarkFalse(obj, meta.ReadyCondition, meta.ArtifactFailedReason, "%s", err)
+			return err
+		}
+
+		if _, err := os.Stat(pp); err != nil {
+			err = fmt.Errorf("path %s not found: %w", p, err)
+			conditions.MarkFalse(obj, meta.ReadyCondition, meta.ArtifactFailedReason, "%s", err)
+			return err
+		}
 	}
 
 	// Report progress and set last attempted revision in status.
@@ -449,28 +463,26 @@ func (r *KustomizationReconciler) reconcile(
 		return fmt.Errorf("failed to build kube client: %w", err)
 	}
 
-	// Generate kustomization.yaml if needed.
-	k, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
-	if err != nil {
-		conditions.MarkFalse(obj, meta.ReadyCondition, meta.BuildFailedReason, "%s", err)
-		return err
-	}
-	err = r.generate(unstructured.Unstructured{Object: k}, tmpDir, dirPath)
+	values, err := r.values(ctx, tmpDir, moduleRootPath, obj)
 	if err != nil {
 		conditions.MarkFalse(obj, meta.ReadyCondition, meta.BuildFailedReason, "%s", err)
 		return err
 	}
 
-	// Register a collector that captures the postBuild.substituteFrom
-	// Secret-sourced variables already loaded internally, so their values can
-	// be redacted from any apply error surfaced below.
-	substituteVars := make(map[string]string)
-	buildCtx := generator.ContextWithSecretVarsCollector(ctx, func(vars map[string]string) {
-		maps.Copy(substituteVars, vars)
-	})
+	resources, err := r.build(ctx, values, obj)
+	if err != nil {
+		conditions.MarkFalse(obj, meta.ReadyCondition, meta.BuildFailedReason, "%s", err)
+		return err
+	}
 
-	// Build the Kustomize overlay and decrypt secrets if needed.
-	resources, err := r.build(buildCtx, obj, unstructured.Unstructured{Object: k}, tmpDir, dirPath)
+	err = r.checkGates(ctx, values, obj)
+	if err != nil {
+		conditions.MarkFalse(obj, meta.ReadyCondition, meta.BuildFailedReason, "%s", err)
+		return err
+	}
+
+	// Convert the build result into Kubernetes unstructured objects.
+	objects, err := ssautil.ReadObjects(bytes.NewReader(resources))
 	if err != nil {
 		conditions.MarkFalse(obj, meta.ReadyCondition, meta.BuildFailedReason, "%s", err)
 		return err
@@ -483,17 +495,10 @@ func (r *KustomizationReconciler) reconcile(
 		historyMeta["originRevision"] = originRevision
 	}
 
-	// Convert the build result into Kubernetes unstructured objects.
-	objects, err := ssautil.ReadObjects(bytes.NewReader(resources))
-	if err != nil {
-		conditions.MarkFalse(obj, meta.ReadyCondition, meta.BuildFailedReason, "%s", err)
-		return err
-	}
-
 	// Create the server-side apply manager.
 	resourceManager := ssa.NewResourceManager(kubeClient, statusPoller, ssa.Owner{
 		Field: r.ControllerName,
-		Group: kustomizev1.GroupVersion.Group,
+		Group: cuev1.GroupVersion.Group,
 	})
 	resourceManager.SetOwnerLabels(objects, obj.GetName(), obj.GetNamespace())
 	resourceManager.SetConcurrency(r.ConcurrentSSA)
@@ -508,7 +513,6 @@ func (r *KustomizationReconciler) reconcile(
 	// Validate and apply resources in stages.
 	drifted, changeSet, err := r.apply(ctx, resourceManager, obj, src, revision, originRevision, objects)
 	if err != nil {
-		err = maskSecretValues(err, substituteVars)
 		obj.Status.History.Upsert(checksum, time.Now(), time.Since(reconcileStart), meta.ReconciliationFailedReason, historyMeta)
 		conditions.MarkFalse(obj, meta.ReadyCondition, meta.ReconciliationFailedReason, "%s", err)
 		return err
@@ -586,21 +590,21 @@ func (r *KustomizationReconciler) reconcile(
 	return nil
 }
 
-// checkDependencies checks if the dependencies of the current Kustomization are ready.
+// checkDependencies checks if the dependencies of the current CueExport are ready.
 // To be considered ready, a dependencies must meet the following criteria:
 // - The dependency exists in the API server.
 // - The CEL expression (if provided) must evaluate to true.
 // - The dependency observed generation must match the current generation.
 // - The dependency Ready condition must be true.
 // - The dependency last applied revision must match the current source artifact revision.
-func (r *KustomizationReconciler) checkDependencies(ctx context.Context,
-	obj *kustomizev1.Kustomization,
+func (r *CueReconciler) checkDependencies(ctx context.Context,
+	obj *cuev1.CueExport,
 	source sourcev1.Source) error {
 
-	// Convert the Kustomization object to Unstructured for CEL evaluation.
+	// Convert the CueExport object to Unstructured for CEL evaluation.
 	objMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
 	if err != nil {
-		return fmt.Errorf("failed to convert Kustomization to unstructured: %w", err)
+		return fmt.Errorf("failed to convert CueExport to unstructured: %w", err)
 	}
 
 	for _, depRef := range obj.Spec.DependsOn {
@@ -613,7 +617,7 @@ func (r *KustomizationReconciler) checkDependencies(ctx context.Context,
 			Namespace: depRef.Namespace,
 			Name:      depRef.Name,
 		}
-		var dep kustomizev1.Kustomization
+		var dep cuev1.CueExport
 		err := r.APIReader.Get(ctx, depName, &dep)
 		if err != nil {
 			return fmt.Errorf("dependency '%s' not found: %w", depName, err)
@@ -668,11 +672,11 @@ func (r *KustomizationReconciler) checkDependencies(ctx context.Context,
 }
 
 // evalReadyExpr evaluates the CEL expression for the dependency readiness check.
-func (r *KustomizationReconciler) evalReadyExpr(
+func (r *CueReconciler) evalReadyExpr(
 	ctx context.Context,
 	expr string,
 	selfMap map[string]any,
-	dep *kustomizev1.Kustomization,
+	dep *cuev1.CueExport,
 ) (bool, error) {
 	const (
 		selfName = "self"
@@ -702,8 +706,8 @@ func (r *KustomizationReconciler) evalReadyExpr(
 
 // getSource resolves the source reference and returns the source object containing the artifact.
 // It returns an error if the source is not found or if access is denied.
-func (r *KustomizationReconciler) getSource(ctx context.Context,
-	obj *kustomizev1.Kustomization) (sourcev1.Source, error) {
+func (r *CueReconciler) getSource(ctx context.Context,
+	obj *cuev1.CueExport) (sourcev1.Source, error) {
 	var src sourcev1.Source
 	sourceNamespace := obj.GetNamespace()
 	if obj.Spec.SourceRef.Namespace != "" {
@@ -782,40 +786,7 @@ func (r *KustomizationReconciler) getSource(ctx context.Context,
 	return src, nil
 }
 
-// maskSecretValues redacts any of the given postBuild.substituteFrom
-// variable values found in the error message, replacing each occurrence
-// with "*****". This extends the existing SOPS decryption redaction (see
-// safeDecrypt) to values substituted into manifests via
-// spec.postBuild.substituteFrom, which the Kubernetes API server can echo
-// back verbatim in an apply validation error (e.g. an over-length label or
-// annotation value).
-func maskSecretValues(err error, vars map[string]string) error {
-	if err == nil || len(vars) == 0 {
-		return err
-	}
-
-	msg := err.Error()
-	for _, v := range vars {
-		if v == "" {
-			continue
-		}
-		if masked, mErr := masktoken.MaskTokenFromString(msg, v); mErr == nil {
-			msg = masked
-		}
-	}
-	return errors.New(msg)
-}
-
-func (r *KustomizationReconciler) generate(obj unstructured.Unstructured,
-	workDir string, dirPath string) error {
-	_, err := generator.NewGenerator(workDir, obj).WriteFile(dirPath)
-	return err
-}
-
-func (r *KustomizationReconciler) build(ctx context.Context,
-	obj *kustomizev1.Kustomization, u unstructured.Unstructured,
-	workDir, dirPath string) ([]byte, error) {
-
+func (r *CueReconciler) values(ctx context.Context, workDir string, root string, obj *cuev1.CueExport) ([]cue.Value, error) {
 	// Build decryptor.
 	decryptorOpts := []decryptor.Option{
 		decryptor.WithRoot(workDir),
@@ -851,67 +822,222 @@ func (r *KustomizationReconciler) build(ctx context.Context,
 		return nil, err
 	}
 
-	// Decrypt Kustomize EnvSources files before build
-	if err = dec.DecryptSources(dirPath); err != nil {
+	// Decrypt SOPS-encrypted files in the source before build.
+	if err = dec.DecryptSources(root); err != nil {
 		return nil, fmt.Errorf("error decrypting sources: %w", err)
 	}
 
-	m, err := generator.SecureBuild(workDir, dirPath, !r.NoRemoteBases)
-	if err != nil {
-		return nil, fmt.Errorf("kustomize build failed: %w", err)
-	}
+	cctx := cuecontext.New()
 
-	for _, res := range m.Resources() {
-		// check if resources conform to the Kubernetes API conventions
-		if res.GetName() == "" || res.GetKind() == "" || res.GetApiVersion() == "" {
-			return nil, fmt.Errorf("failed to decode Kubernetes apiVersion, kind and name from: %v", res.String())
-		}
-
-		// check if resources are encrypted and decrypt them before generating the final YAML
-		if obj.Spec.Decryption != nil {
-			outRes, err := dec.DecryptResource(res)
+	tags := make([]string, 0, len(obj.Spec.Tags))
+	for _, t := range obj.Spec.Tags {
+		if t.ValueFrom != nil {
+			val, err := r.getValueFromSource(ctx, obj.Namespace, t.ValueFrom)
 			if err != nil {
-				return nil, fmt.Errorf("decryption failed for '%s/%s': %w", res.GetGvk(), res.GetName(), err)
+				return nil, err
 			}
-
-			if outRes != nil {
-				_, err = m.Replace(res)
-				if err != nil {
-					return nil, err
-				}
-			}
-		}
-
-		// run variable substitutions
-		if obj.Spec.PostBuild != nil {
-			always := obj.GetSubstituteStrategy() == kustomizev1.SubstituteStrategyAlways
-			outRes, err := generator.SubstituteVariables(ctx, r.Client, u, res,
-				generator.SubstituteWithStrict(r.StrictSubstitutions),
-				generator.SubstituteWithAlways(always))
-			if err != nil {
-				return nil, fmt.Errorf("post build failed for '%s/%s': %w", res.GetGvk(), res.GetName(), err)
-			}
-
-			if outRes != nil {
-				_, err = m.Replace(res)
-				if err != nil {
-					return nil, err
-				}
-			}
+			tags = append(tags, fmt.Sprintf("%s=%s", t.Name, val))
+		} else if t.Value != "" {
+			tags = append(tags, fmt.Sprintf("%s=%s", t.Name, t.Value))
+		} else {
+			tags = append(tags, t.Name)
 		}
 	}
 
-	resources, err := m.AsYaml()
+	cfg := &load.Config{
+		Dir:        root,
+		ModuleRoot: root,
+		Package:    obj.Spec.Package,
+		Tags:       tags,
+		TagVars:    load.DefaultTagVars(),
+	}
+
+	ix := load.Instances(obj.Spec.Paths, cfg)
+
+	for _, inst := range ix {
+		if inst.Err != nil {
+			return nil, inst.Err
+		}
+	}
+
+	values, err := cctx.BuildInstances(ix)
 	if err != nil {
-		return nil, fmt.Errorf("kustomize build failed: %w", err)
+		return nil, fmt.Errorf("failed to build instances: %w", err)
 	}
 
-	return resources, nil
+	return values, nil
 }
 
-func (r *KustomizationReconciler) apply(ctx context.Context,
+func (r *CueReconciler) getValueFromSource(ctx context.Context, namespace string, tag *cuev1.TagSource) (string, error) {
+	if tag.ConfigMapKeyRef != nil {
+		ref := types.NamespacedName{
+			Namespace: namespace,
+			Name:      tag.ConfigMapKeyRef.Name,
+		}
+		var cm corev1.ConfigMap
+		if err := r.Get(ctx, ref, &cm); err != nil {
+			return "", fmt.Errorf("failed to get configmap: %w", err)
+		}
+		val, ok := cm.Data[tag.ConfigMapKeyRef.Key]
+		if !ok {
+			return "", fmt.Errorf("missing key %s in ConfigMap %s", tag.ConfigMapKeyRef.Key, tag.ConfigMapKeyRef.Name)
+		}
+		return val, nil
+	} else if tag.SecretKeyRef != nil {
+		ref := types.NamespacedName{
+			Namespace: namespace,
+			Name:      tag.SecretKeyRef.Name,
+		}
+		var cm corev1.Secret
+		if err := r.Get(ctx, ref, &cm); err != nil {
+			return "", fmt.Errorf("failed to get secret: %w", err)
+		}
+		val, ok := cm.Data[tag.SecretKeyRef.Key]
+		if !ok {
+			return "", fmt.Errorf("missing key %s in Secret %s", tag.SecretKeyRef.Key, tag.SecretKeyRef.Name)
+		}
+		return string(val), nil
+	}
+	return "", fmt.Errorf("either ConfigMap or Secret has to be specified")
+}
+
+var (
+	apiVersionPath   = cue.ParsePath("apiVersion")
+	kindPath         = cue.ParsePath("kind")
+	metadataNamePath = cue.ParsePath("metadata.name")
+)
+
+func (r *CueReconciler) build(ctx context.Context, values []cue.Value, obj *cuev1.CueExport) ([]byte, error) {
+	log := ctrl.LoggerFrom(ctx)
+	timeout := obj.GetTimeout()
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	log.V(1).Info("building resources", "len(values)", len(values))
+
+	resources := [][]byte{}
+	errors := []error{}
+	for _, value := range values {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("failed to build cue values: %w", ctx.Err())
+		}
+		log.V(1).Info("searching for resources", "value.Kind", value.Kind())
+
+		if len(obj.Spec.Exprs) > 0 {
+			for _, e := range obj.Spec.Exprs {
+				log.V(1).Info("evaluating expr", "expr", e)
+				ex, err := parser.ParseExpr("", e)
+				if err != nil {
+					errors = append(errors, err)
+				} else {
+					result := value.Context().BuildExpr(ex, cue.Scope(value), cue.InferBuiltins(true))
+					moreResources, err := marshalMaybeList(result)
+					if err != nil {
+						errors = append(errors, err)
+					}
+					resources = append(resources, moreResources...)
+				}
+			}
+		} else {
+			err := value.Err()
+			log.V(1).Info("searching for apiVersion, kind, and metadata.name fields in value", "err", err)
+			if err != nil {
+				errors = append(errors, err)
+			}
+			value.Walk(func(v cue.Value) bool {
+				if v.Kind() == cue.StructKind &&
+					v.LookupPath(apiVersionPath).Exists() &&
+					v.LookupPath(kindPath).Exists() &&
+					v.LookupPath(metadataNamePath).Exists() {
+
+					log.V(1).Info("found for apiVersion, kind, and metadata.name fields in struct", "path", v.Path())
+
+					resource, err := v.MarshalJSON()
+					if err != nil {
+						errors = append(errors, err)
+						log.V(1).Info("added err to to errors", "error", err)
+					} else {
+						resources = append(resources, resource)
+						log.V(1).Info("added value to objects")
+					}
+
+					return false
+				}
+				return true
+			}, nil)
+		}
+	}
+
+	if len(errors) > 0 {
+		return nil, kerrors.NewAggregate(errors)
+	}
+
+	if len(resources) == 0 {
+		return nil, fmt.Errorf("found no objects in values")
+	}
+
+	return bytes.Join(resources, []byte("\n---\n")), nil
+}
+
+func (r *CueReconciler) checkGates(ctx context.Context, values []cue.Value, obj *cuev1.CueExport) error {
+	log := ctrl.LoggerFrom(ctx)
+
+	var errors []error
+	for _, g := range obj.Spec.Gates {
+		ex, err := parser.ParseExpr("", g.Expr)
+		if err != nil {
+			errors = append(errors, fmt.Errorf("failed to parse gate expr: %w", err))
+			continue
+		}
+
+		for _, value := range values {
+			result := value.Context().BuildExpr(ex, cue.Scope(value), cue.InferBuiltins(true))
+
+			valid := result.Validate()
+			open, err := result.Bool()
+			if !open || valid != nil {
+				log.Info("gate check failed", "gate", g.Name, "expr", g.Expr, "result", result, "error", err)
+				errors = append(errors, fmt.Errorf("%s failed: %w", g.Name, err))
+			}
+		}
+	}
+
+	return kerrors.NewAggregate(errors)
+}
+
+func marshalMaybeList(value cue.Value) ([][]byte, error) {
+	errors := []error{}
+	objects := [][]byte{}
+	switch value.Kind() {
+	case cue.StructKind:
+		obj, err := value.MarshalJSON()
+		if err != nil {
+			return nil, err
+		}
+		objects = append(objects, obj)
+	case cue.ListKind:
+		objects := [][]byte{}
+		items, err := value.List()
+		if err != nil {
+			return nil, err
+		}
+		for hasNext := items.Next(); hasNext; hasNext = items.Next() {
+			object, err := items.Value().MarshalJSON()
+			if err != nil {
+				errors = append(errors, err)
+			} else {
+				objects = append(objects, object)
+			}
+		}
+	default:
+		return nil, fmt.Errorf("unknown kubernetes object kind %v", value)
+	}
+	return objects, kerrors.NewAggregate(errors)
+}
+
+func (r *CueReconciler) apply(ctx context.Context,
 	manager *ssa.ResourceManager,
-	obj *kustomizev1.Kustomization,
+	obj *cuev1.CueExport,
 	src sourcev1.Source,
 	revision string,
 	originRevision string,
@@ -929,14 +1055,14 @@ func (r *KustomizationReconciler) apply(ctx context.Context,
 	applyOpts := ssa.DefaultApplyOptions()
 	applyOpts.Force = obj.Spec.Force
 	applyOpts.ExclusionSelector = map[string]string{
-		fmt.Sprintf("%s/reconcile", kustomizev1.GroupVersion.Group): kustomizev1.DisabledValue,
-		fmt.Sprintf("%s/ssa", kustomizev1.GroupVersion.Group):       kustomizev1.IgnoreValue,
+		fmt.Sprintf("%s/reconcile", cuev1.GroupVersion.Group): cuev1.DisabledValue,
+		fmt.Sprintf("%s/ssa", cuev1.GroupVersion.Group):       cuev1.IgnoreValue,
 	}
 	applyOpts.IfNotPresentSelector = map[string]string{
-		fmt.Sprintf("%s/ssa", kustomizev1.GroupVersion.Group): kustomizev1.IfNotPresentValue,
+		fmt.Sprintf("%s/ssa", cuev1.GroupVersion.Group): cuev1.IfNotPresentValue,
 	}
 	applyOpts.ForceSelector = map[string]string{
-		fmt.Sprintf("%s/force", kustomizev1.GroupVersion.Group): kustomizev1.EnabledValue,
+		fmt.Sprintf("%s/force", cuev1.GroupVersion.Group): cuev1.EnabledValue,
 	}
 	applyOpts.CustomStageKinds = r.CustomStageKinds
 	applyOpts.MigrateAPIVersion = r.MigrateAPIVersion
@@ -948,8 +1074,8 @@ func (r *KustomizationReconciler) apply(ctx context.Context,
 		ownershipConflicts[subject] = previousOwner.String()
 		ownershipConflictsMu.Unlock()
 		ownershipWarning.Do(func() {
-			r.EventRecorder.Eventf(obj, src, corev1.EventTypeWarning, "OwnershipConflict", kustomizev1.ActionApply.String(),
-				"Resources are also managed by other Kustomizations, fields may be overwritten. See controller logs for details.")
+			r.EventRecorder.Eventf(obj, src, corev1.EventTypeWarning, "OwnershipConflict", cuev1.ActionApply.String(),
+				"Resources are also managed by other CueExports, fields may be overwritten. See controller logs for details.")
 		})
 	}
 
@@ -1029,18 +1155,11 @@ func (r *KustomizationReconciler) apply(ctx context.Context,
 		Annotations: []string{
 			// remove the kubectl annotation
 			corev1.LastAppliedConfigAnnotation,
-			// remove deprecated fluxcd.io annotations
-			"kustomize.toolkit.fluxcd.io/checksum",
-			"fluxcd.io/sync-checksum",
-		},
-		Labels: []string{
-			// remove deprecated fluxcd.io labels
-			"fluxcd.io/sync-gc-mark",
 		},
 		FieldManagers:             fieldManagers,
 		FieldManagersBeforeDryRun: fieldManagersBeforeDryRun,
 		Exclusions: map[string]string{
-			fmt.Sprintf("%s/ssa", kustomizev1.GroupVersion.Group): kustomizev1.MergeValue,
+			fmt.Sprintf("%s/ssa", cuev1.GroupVersion.Group): cuev1.MergeValue,
 		},
 	}
 
@@ -1060,7 +1179,7 @@ func (r *KustomizationReconciler) apply(ctx context.Context,
 		changeSet, err := manager.ApplyAllStaged(ctx, objects, applyOpts)
 
 		if len(ownershipConflicts) > 0 {
-			log.Info("Resources are also managed by other Kustomizations", "conflicts", ownershipConflicts)
+			log.Info("Resources are also managed by other CueExports", "conflicts", ownershipConflicts)
 		}
 
 		if changeSet != nil && len(changeSet.Entries) > 0 {
@@ -1093,16 +1212,16 @@ func (r *KustomizationReconciler) apply(ctx context.Context,
 	// emit event only if the server-side apply resulted in changes
 	applyLog := strings.TrimSuffix(changeSetLog.String(), "\n")
 	if applyLog != "" {
-		r.event(obj, src, revision, originRevision, eventv1.EventSeverityInfo, kustomizev1.ActionApply, applyLog, nil)
+		r.event(obj, src, revision, originRevision, eventv1.EventSeverityInfo, cuev1.ActionApply, applyLog, nil)
 	}
 
 	return applyLog != "", resultSet, nil
 }
 
-func (r *KustomizationReconciler) checkHealth(ctx context.Context,
+func (r *CueReconciler) checkHealth(ctx context.Context,
 	manager *ssa.ResourceManager,
 	patcher *patch.SerialPatcher,
-	obj *kustomizev1.Kustomization,
+	obj *cuev1.CueExport,
 	src sourcev1.Source,
 	revision string,
 	originRevision string,
@@ -1143,7 +1262,7 @@ func (r *KustomizationReconciler) checkHealth(ctx context.Context,
 	// Guard against deadlock (waiting on itself).
 	var toCheck []object.ObjMetadata
 	for _, o := range objects {
-		if o.GroupKind.Kind == kustomizev1.KustomizationKind &&
+		if o.GroupKind.Kind == cuev1.CueExportKind &&
 			o.Name == obj.GetName() &&
 			o.Namespace == obj.GetNamespace() {
 			continue
@@ -1181,7 +1300,7 @@ func (r *KustomizationReconciler) checkHealth(ctx context.Context,
 	// Emit recovery event if the previous health check failed.
 	msg := fmt.Sprintf("Health check passed in %s", time.Since(checkStart).String())
 	if !wasHealthy || (isNewRevision && drifted) {
-		r.event(obj, src, revision, originRevision, eventv1.EventSeverityInfo, kustomizev1.ActionHealthCheck, msg, nil)
+		r.event(obj, src, revision, originRevision, eventv1.EventSeverityInfo, cuev1.ActionHealthCheck, msg, nil)
 	}
 
 	conditions.MarkTrue(obj, meta.HealthyCondition, meta.SucceededReason, "%s", msg)
@@ -1197,10 +1316,10 @@ func (r *KustomizationReconciler) checkHealth(ctx context.Context,
 // confirmed by the apiserver (e.g. rejected by an admission webhook). Callers
 // must merge those survivors back into status.Inventory; otherwise the next
 // reconcile's old-vs-new diff will not surface them again and they become
-// untracked orphans labeled with this Kustomization. See issue #1664.
-func (r *KustomizationReconciler) prune(ctx context.Context,
+// untracked orphans labeled with this CueExport. See issue #1664.
+func (r *CueReconciler) prune(ctx context.Context,
 	manager *ssa.ResourceManager,
-	obj *kustomizev1.Kustomization,
+	obj *cuev1.CueExport,
 	src sourcev1.Source,
 	revision string,
 	originRevision string,
@@ -1215,7 +1334,7 @@ func (r *KustomizationReconciler) prune(ctx context.Context,
 	if err != nil {
 		// Identify objects whose DELETE wasn't confirmed (apiserver rejected,
 		// transient error, etc.) so the caller can re-track them. SkippedAction
-		// entries are intentional opt-outs (kustomize.toolkit.fluxcd.io/prune:
+		// entries are intentional opt-outs (cue.toolkit.fluxcd.io/prune:
 		// disabled) and are treated as settled, otherwise we'd cause an endless
 		// retry of a delete the operator explicitly disabled.
 		return false, pruneSurvivors(objects, changeSet), err
@@ -1224,7 +1343,7 @@ func (r *KustomizationReconciler) prune(ctx context.Context,
 	// emit event only if the prune operation resulted in changes
 	if changeSet != nil && len(changeSet.Entries) > 0 {
 		log.Info(fmt.Sprintf("garbage collection completed: %s", changeSet.String()))
-		r.event(obj, src, revision, originRevision, eventv1.EventSeverityInfo, kustomizev1.ActionPrune, changeSet.String(), nil)
+		r.event(obj, src, revision, originRevision, eventv1.EventSeverityInfo, cuev1.ActionPrune, changeSet.String(), nil)
 		return true, nil, nil
 	}
 
@@ -1260,8 +1379,8 @@ func pruneSurvivors(objects []*unstructured.Unstructured, changeSet *ssa.ChangeS
 
 // finalizerShouldDeleteResources determines if resources should be deleted
 // based on the object's inventory and deletion policy.
-// A suspended Kustomization or one without an inventory will not delete resources.
-func finalizerShouldDeleteResources(obj *kustomizev1.Kustomization) bool {
+// A suspended CueExport or one without an inventory will not delete resources.
+func finalizerShouldDeleteResources(obj *cuev1.CueExport) bool {
 	if obj.Spec.Suspend {
 		return false
 	}
@@ -1271,25 +1390,25 @@ func finalizerShouldDeleteResources(obj *kustomizev1.Kustomization) bool {
 	}
 
 	switch obj.GetDeletionPolicy() {
-	case kustomizev1.DeletionPolicyMirrorPrune:
+	case cuev1.DeletionPolicyMirrorPrune:
 		return obj.Spec.Prune
-	case kustomizev1.DeletionPolicyDelete:
+	case cuev1.DeletionPolicyDelete:
 		return true
-	case kustomizev1.DeletionPolicyWaitForTermination:
+	case cuev1.DeletionPolicyWaitForTermination:
 		return true
 	default:
 		return false
 	}
 }
 
-// finalize handles the finalization logic for a Kustomization resource during its deletion process.
-// Managed resources are pruned based on the deletion policy and suspended state of the Kustomization.
+// finalize handles the finalization logic for a CueExport resource during its deletion process.
+// Managed resources are pruned based on the deletion policy and suspended state of the CueExport.
 // When the policy is set to WaitForTermination, the function blocks and waits for the resources
 // to be terminated by the Kubernetes Garbage Collector for the specified timeout duration.
 // If the service account used for impersonation is no longer available or if a timeout occurs
 // while waiting for resources to be terminated, an error is logged and the finalizer is removed.
-func (r *KustomizationReconciler) finalize(ctx context.Context,
-	obj *kustomizev1.Kustomization, src sourcev1.Source) (ctrl.Result, error) {
+func (r *CueReconciler) finalize(ctx context.Context,
+	obj *cuev1.CueExport, src sourcev1.Source) (ctrl.Result, error) {
 	log := ctrl.LoggerFrom(ctx)
 	if finalizerShouldDeleteResources(obj) {
 		objects, _ := inventory.List(obj.Status.Inventory)
@@ -1325,13 +1444,13 @@ func (r *KustomizationReconciler) finalize(ctx context.Context,
 
 			resourceManager := ssa.NewResourceManager(kubeClient, nil, ssa.Owner{
 				Field: r.ControllerName,
-				Group: kustomizev1.GroupVersion.Group,
+				Group: cuev1.GroupVersion.Group,
 			})
 
 			changeSet, err := deleteObjects(ctx, obj, resourceManager, objects)
 			if err != nil {
 				r.event(obj, src, obj.Status.LastAppliedRevision, obj.Status.LastAppliedOriginRevision,
-					eventv1.EventSeverityError, kustomizev1.ActionFinalize, "pruning for deleted resource failed", nil)
+					eventv1.EventSeverityError, cuev1.ActionFinalize, "pruning for deleted resource failed", nil)
 				// Return the error so we retry the failed garbage collection
 				return ctrl.Result{}, err
 			}
@@ -1339,10 +1458,10 @@ func (r *KustomizationReconciler) finalize(ctx context.Context,
 			if changeSet != nil && len(changeSet.Entries) > 0 {
 				// Emit event with the resources marked for deletion.
 				r.event(obj, src, obj.Status.LastAppliedRevision, obj.Status.LastAppliedOriginRevision,
-					eventv1.EventSeverityInfo, kustomizev1.ActionFinalize, changeSet.String(), nil)
+					eventv1.EventSeverityInfo, cuev1.ActionFinalize, changeSet.String(), nil)
 
 				// Wait for the resources marked for deletion to be terminated.
-				if obj.GetDeletionPolicy() == kustomizev1.DeletionPolicyWaitForTermination {
+				if obj.GetDeletionPolicy() == cuev1.DeletionPolicyWaitForTermination {
 					if err := resourceManager.WaitForSetTermination(changeSet, ssa.WaitOptions{
 						Interval: 2 * time.Second,
 						Timeout:  obj.GetTimeout(),
@@ -1351,7 +1470,7 @@ func (r *KustomizationReconciler) finalize(ctx context.Context,
 						msg := "failed to wait for resources termination"
 						log.Error(err, msg)
 						r.event(obj, src, obj.Status.LastAppliedRevision, obj.Status.LastAppliedOriginRevision,
-							eventv1.EventSeverityError, kustomizev1.ActionWaitForTermination, msg, nil)
+							eventv1.EventSeverityError, cuev1.ActionWaitForTermination, msg, nil)
 					}
 				}
 			}
@@ -1360,38 +1479,38 @@ func (r *KustomizationReconciler) finalize(ctx context.Context,
 			msg := fmt.Sprintf("unable to prune objects: \n%s", ssautil.FmtUnstructuredList(objects))
 			log.Error(fmt.Errorf("skiping pruning, failed to find account to impersonate"), msg)
 			r.event(obj, src, obj.Status.LastAppliedRevision, obj.Status.LastAppliedOriginRevision,
-				eventv1.EventSeverityError, kustomizev1.ActionFinalize, msg, nil)
+				eventv1.EventSeverityError, cuev1.ActionFinalize, msg, nil)
 		}
 	}
 
 	// Remove our finalizer from the list and update it
-	controllerutil.RemoveFinalizer(obj, kustomizev1.KustomizationFinalizer)
+	controllerutil.RemoveFinalizer(obj, cuev1.CueExportFinalizer)
 
 	// Cleanup caches.
-	for _, op := range kustomizev1.AllMetrics {
-		r.TokenCache.DeleteEventsForObject(kustomizev1.KustomizationKind, obj.GetName(), obj.GetNamespace(), op)
+	for _, op := range cuev1.AllMetrics {
+		r.TokenCache.DeleteEventsForObject(cuev1.CueExportKind, obj.GetName(), obj.GetNamespace(), op)
 	}
 
 	// Stop reconciliation as the object is being deleted
 	return ctrl.Result{}, nil
 }
 
-func (r *KustomizationReconciler) event(obj *kustomizev1.Kustomization,
+func (r *CueReconciler) event(obj *cuev1.CueExport,
 	src sourcev1.Source,
 	revision string,
 	originRevision string,
 	severity string,
-	action kustomizev1.Action,
+	action cuev1.Action,
 	msg string,
 	metadata map[string]string) {
 	if metadata == nil {
 		metadata = map[string]string{}
 	}
 	if revision != "" {
-		metadata[kustomizev1.GroupVersion.Group+"/"+eventv1.MetaRevisionKey] = revision
+		metadata[cuev1.GroupVersion.Group+"/"+eventv1.MetaRevisionKey] = revision
 	}
 	if originRevision != "" {
-		metadata[kustomizev1.GroupVersion.Group+"/"+eventv1.MetaOriginRevisionKey] = originRevision
+		metadata[cuev1.GroupVersion.Group+"/"+eventv1.MetaOriginRevisionKey] = originRevision
 	}
 
 	reason := severity
@@ -1407,8 +1526,8 @@ func (r *KustomizationReconciler) event(obj *kustomizev1.Kustomization,
 	r.EventRecorder.AnnotatedEventf(obj, src, metadata, eventType, reason, action.String(), "%s", msg)
 }
 
-func (r *KustomizationReconciler) finalizeStatus(ctx context.Context,
-	obj *kustomizev1.Kustomization,
+func (r *CueReconciler) finalizeStatus(ctx context.Context,
+	obj *cuev1.CueExport,
 	patcher *patch.SerialPatcher) error {
 	// Set the value of the reconciliation request in status.
 	if v, ok := meta.ReconcileAnnotationValue(obj.GetAnnotations()); ok {
@@ -1435,8 +1554,8 @@ func (r *KustomizationReconciler) finalizeStatus(ctx context.Context,
 	return r.patch(ctx, obj, patcher)
 }
 
-func (r *KustomizationReconciler) patch(ctx context.Context,
-	obj *kustomizev1.Kustomization,
+func (r *CueReconciler) patch(ctx context.Context,
+	obj *cuev1.CueExport,
 	patcher *patch.SerialPatcher) (retErr error) {
 
 	// Configure the runtime patcher.
@@ -1472,8 +1591,8 @@ func (r *KustomizationReconciler) patch(ctx context.Context,
 // Kubernetes client of the controller and the status poller.
 // Should be used for reconciliations that are not configured to use
 // ServiceAccount impersonation or kubeconfig.
-func (r *KustomizationReconciler) getClientAndPoller(
-	obj *kustomizev1.Kustomization,
+func (r *CueReconciler) getClientAndPoller(
+	obj *cuev1.CueExport,
 	readerCtor func(apimeta.RESTMapper) engine.StatusReader,
 ) (client.Client, *polling.StatusPoller) {
 
@@ -1492,9 +1611,9 @@ func (r *KustomizationReconciler) getClientAndPoller(
 }
 
 // getProviderRESTConfigFetcher returns a ProviderRESTConfigFetcher for the
-// Kustomization object, which is used to fetch the kubeconfig for a ConfigMap
-// reference in the Kustomization spec.
-func (r *KustomizationReconciler) getProviderRESTConfigFetcher(obj *kustomizev1.Kustomization) runtimeClient.ProviderRESTConfigFetcher {
+// CueExport object, which is used to fetch the kubeconfig for a ConfigMap
+// reference in the CueExport spec.
+func (r *CueReconciler) getProviderRESTConfigFetcher(obj *cuev1.CueExport) runtimeClient.ProviderRESTConfigFetcher {
 	var provider runtimeClient.ProviderRESTConfigFetcher
 	if kc := obj.Spec.KubeConfig; kc != nil && kc.SecretRef == nil && kc.ConfigMapRef != nil {
 		var opts []authutils.Option
@@ -1502,13 +1621,13 @@ func (r *KustomizationReconciler) getProviderRESTConfigFetcher(obj *kustomizev1.
 			opts = append(opts, authutils.WithDefaultServiceAccount(r.DefaultKubeConfigServiceAccount))
 		}
 		authOpts := []auth.Option{
-			auth.WithObject(kustomizev1.GroupVersion.Group, kustomizev1.KustomizationKind, obj),
+			auth.WithObject(cuev1.GroupVersion.Group, cuev1.CueExportKind, obj),
 			auth.WithSPIFFEBrokerAPI(r.SPIFFEBroker),
 		}
 		if r.TokenCache != nil {
 			authOpts = append(authOpts,
 				auth.WithCache(*r.TokenCache),
-				auth.WithCacheOperation(kustomizev1.MetricFetchKubeConfig))
+				auth.WithCacheOperation(cuev1.MetricFetchKubeConfig))
 		}
 		opts = append(opts, authutils.WithAuthOptions(authOpts...))
 		provider = runtimeClient.ProviderRESTConfigFetcher(authutils.GetRESTConfigFetcher(opts...))
@@ -1520,7 +1639,7 @@ func (r *KustomizationReconciler) getProviderRESTConfigFetcher(obj *kustomizev1.
 // and returns a ChangeSet containing the metadata of the deleted objects.
 func deleteObjects(
 	ctx context.Context,
-	obj *kustomizev1.Kustomization,
+	obj *cuev1.CueExport,
 	manager *ssa.ResourceManager,
 	objects []*unstructured.Unstructured,
 ) (*ssa.ChangeSet, error) {
@@ -1528,9 +1647,9 @@ func deleteObjects(
 		PropagationPolicy: metav1.DeletePropagationBackground,
 		Inclusions:        manager.GetOwnerLabels(obj.Name, obj.Namespace),
 		Exclusions: map[string]string{
-			fmt.Sprintf("%s/prune", kustomizev1.GroupVersion.Group):     kustomizev1.DisabledValue,
-			fmt.Sprintf("%s/reconcile", kustomizev1.GroupVersion.Group): kustomizev1.DisabledValue,
-			fmt.Sprintf("%s/ssa", kustomizev1.GroupVersion.Group):       kustomizev1.IgnoreValue,
+			fmt.Sprintf("%s/prune", cuev1.GroupVersion.Group):     cuev1.DisabledValue,
+			fmt.Sprintf("%s/reconcile", cuev1.GroupVersion.Group): cuev1.DisabledValue,
+			fmt.Sprintf("%s/ssa", cuev1.GroupVersion.Group):       cuev1.IgnoreValue,
 		},
 	}
 	return manager.DeleteAll(ctx, objects, opts)

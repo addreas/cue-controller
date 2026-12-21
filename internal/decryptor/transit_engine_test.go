@@ -34,7 +34,7 @@ import (
 
 	cryptov1 "github.com/fluxcd/pkg/apis/crypto/v1"
 
-	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
+	cuev1 "github.com/addreas/cue-controller/api/v1"
 )
 
 func TestDecryptor_SetAuthOptionsTransitEngine(t *testing.T) {
@@ -56,11 +56,11 @@ func TestDecryptor_SetAuthOptionsTransitEngine(t *testing.T) {
 
 	d := &Decryptor{
 		client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(sa).Build(),
-		kustomization: &kustomizev1.Kustomization{
+		cueExport: &cuev1.CueExport{
 			Name:      "test",
 			Namespace: sa.Namespace,
-			Spec: kustomizev1.KustomizationSpec{
-				Decryption: &kustomizev1.Decryption{
+			Spec: cuev1.CueExportSpec{
+				Decryption: &cuev1.Decryption{
 					Provider:           DecryptionProviderSOPS,
 					ServiceAccountName: sa.Name,
 				},

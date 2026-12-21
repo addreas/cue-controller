@@ -4,21 +4,20 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.21.0
-    kustomize.toolkit.fluxcd.io/substitute: disabled
-  name: kustomizations.kustomize.toolkit.fluxcd.io
+  name: cueexports.cue.toolkit.fluxcd.io
 spec:
-  group: kustomize.toolkit.fluxcd.io
+  group: cue.toolkit.fluxcd.io
   names:
     categories:
     - all
     - fluxcd
     - fluxcd-appliers
-    kind: Kustomization
-    listKind: KustomizationList
-    plural: kustomizations
+    kind: CueExport
+    listKind: CueExportList
+    plural: cueexports
     shortNames:
-    - ks
-    singular: kustomization
+    - ce
+    singular: cueexport
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
@@ -34,7 +33,7 @@ spec:
     name: v1
     schema:
       openAPIV3Schema:
-        description: Kustomization is the Schema for the kustomizations API.
+        description: CueExport is the Schema for the cue exports API.
         properties:
           apiVersion:
             description: |-
@@ -55,23 +54,9 @@ spec:
             type: object
           spec:
             description: |-
-              KustomizationSpec defines the configuration to calculate the desired state
-              from a Source using Kustomize.
+              CueExportSpec defines the configuration to calculate the desired state
+              from a Source using CUE.
             properties:
-              buildMetadata:
-                description: |-
-                  BuildMetadata specifies which kustomize build metadata should be added
-                  to the built resources. The allowed values are 'originAnnotations' to
-                  annotate resources with their source origin, and 'transformerAnnotations'
-                  to annotate resources with the transformers that produced them.
-                items:
-                  description: BuildMetadataOption defines the supported buildMetadata
-                    options.
-                  enum:
-                  - originAnnotations
-                  - transformerAnnotations
-                  type: string
-                type: array
               commonMetadata:
                 description: |-
                   CommonMetadata specifies the common labels and annotations that are
@@ -89,11 +74,6 @@ spec:
                     description: Labels to be added to the object's metadata.
                     type: object
                 type: object
-              components:
-                description: Components specifies relative paths to kustomize Components.
-                items:
-                  type: string
-                type: array
               decryption:
                 description: Decrypt Kubernetes secrets before applying them on the
                   cluster.
@@ -130,7 +110,7 @@ spec:
               deletionPolicy:
                 description: |-
                   DeletionPolicy can be used to control garbage collection when this
-                  Kustomization is deleted. Valid values are ('MirrorPrune', 'Delete',
+                  CueExport is deleted. Valid values are ('MirrorPrune', 'Delete',
                   'WaitForTermination', 'Orphan'). 'MirrorPrune' mirrors the Prune field
                   (orphan if false, delete if true). Defaults to 'MirrorPrune'.
                 enum:
@@ -142,8 +122,8 @@ spec:
               dependsOn:
                 description: |-
                   DependsOn may contain a DependencyReference slice
-                  with references to Kustomization resources that must be ready before this
-                  Kustomization can be reconciled.
+                  with references to CueExport resources that must be ready before this
+                  CueExport can be reconciled.
                 items:
                   description: |-
                     DependencyReference contains enough information to locate the referenced Kubernetes resource object
@@ -169,12 +149,36 @@ spec:
                   - name
                   type: object
                 type: array
+              expressions:
+                description: The CUE expression(s) to execute.
+                items:
+                  type: string
+                type: array
               force:
                 default: false
                 description: |-
                   Force instructs the controller to recreate resources
                   when patching fails due to an immutable field change.
                 type: boolean
+              gates:
+                description: |-
+                  A list of CUE expressions that must be true for the CUE instance to be
+                  reconciled.
+                items:
+                  description: GateExpr defines a CUE expression that must be true
+                    for the CUE instance to be reconciled.
+                  properties:
+                    expr:
+                      description: The CUE expression to evaluate.
+                      type: string
+                    name:
+                      description: The name of the gate.
+                      type: string
+                  required:
+                  - expr
+                  - name
+                  type: object
+                type: array
               healthCheckExprs:
                 description: |-
                   HealthCheckExprs is a list of healthcheck expressions for evaluating the
@@ -240,7 +244,7 @@ spec:
                 description: |-
                   Ignore is a list of rules for specifying which changes to ignore
                   during drift detection. These rules are applied to the resources managed
-                  by the Kustomization and are used to exclude specific JSON pointer paths
+                  by the CueExport and are used to exclude specific JSON pointer paths
                   from the drift detection and apply process.
                 items:
                   description: |-
@@ -259,7 +263,7 @@ spec:
                         Target is a selector for specifying Kubernetes objects to which this
                         rule applies.
                         If Target is not set, the Paths will be ignored for all Kubernetes
-                        objects within the manifest of the Kustomization.
+                        objects within the manifest of the CueExport.
                       properties:
                         annotationSelector:
                           description: |-
@@ -303,56 +307,21 @@ spec:
                   - paths
                   type: object
                 type: array
-              ignoreMissingComponents:
-                description: |-
-                  IgnoreMissingComponents instructs the controller to ignore Components paths
-                  not found in source by removing them from the generated kustomization.yaml
-                  before running kustomize build.
-                type: boolean
-              images:
-                description: |-
-                  Images is a list of (image name, new name, new tag or digest)
-                  for changing image names, tags or digests. This can also be achieved with a
-                  patch, but this operator is simpler to specify.
-                items:
-                  description: Image contains an image name, a new name, a new tag
-                    or digest, which will replace the original name and tag.
-                  properties:
-                    digest:
-                      description: |-
-                        Digest is the value used to replace the original image tag.
-                        If digest is present NewTag value is ignored.
-                      type: string
-                    name:
-                      description: Name is a tag-less image name.
-                      type: string
-                    newName:
-                      description: NewName is the value used to replace the original
-                        name.
-                      type: string
-                    newTag:
-                      description: NewTag is the value used to replace the original
-                        tag.
-                      type: string
-                  required:
-                  - name
-                  type: object
-                type: array
               interval:
                 description: |-
-                  The interval at which to reconcile the Kustomization.
+                  The interval at which to reconcile the CueExport.
                   This interval is approximate and may be subject to jitter to ensure
                   efficient use of resources.
                 pattern: ^([0-9]+(\.[0-9]+)?(ms|s|m|h))+$
                 type: string
               kubeConfig:
                 description: |-
-                  The KubeConfig for reconciling the Kustomization on a remote cluster.
-                  When used in combination with KustomizationSpec.ServiceAccountName,
+                  The KubeConfig for reconciling the CueExport on a remote cluster.
+                  When used in combination with CueExportSpec.ServiceAccountName,
                   forces the controller to act on behalf of that Service Account at the
                   target cluster.
                   If the --default-service-account flag is set, its value will be used as
-                  the default for KustomizationSpec.ServiceAccountName when it is empty.
+                  the default for CueExportSpec.ServiceAccountName when it is empty.
                 properties:
                   configMapRef:
                     description: |-
@@ -418,167 +387,36 @@ spec:
                 - message: exactly one of spec.kubeConfig.configMapRef or spec.kubeConfig.secretRef
                     must be specified
                   rule: has(self.configMapRef) != has(self.secretRef)
-              namePrefix:
-                description: NamePrefix will prefix the names of all managed resources.
-                maxLength: 200
-                minLength: 1
-                type: string
-              nameSuffix:
-                description: NameSuffix will suffix the names of all managed resources.
-                maxLength: 200
-                minLength: 1
-                type: string
-              patches:
+              package:
                 description: |-
-                  Strategic merge and JSON patches, defined as inline YAML objects,
-                  capable of targeting objects based on kind, label and annotation selectors.
+                  The CUE package to use for the CUE instance. This is useful when applying
+                  a CUE schema to plain yaml files.
+                type: string
+              paths:
+                description: The paths at which the CUE instances will be built from.
                 items:
-                  description: |-
-                    Patch contains an inline StrategicMerge or JSON6902 patch, and the target the patch should
-                    be applied to.
-                  properties:
-                    patch:
-                      description: |-
-                        Patch contains an inline StrategicMerge patch or an inline JSON6902 patch with
-                        an array of operation objects.
-                      type: string
-                    target:
-                      description: Target points to the resources that the patch document
-                        should be applied to.
-                      properties:
-                        annotationSelector:
-                          description: |-
-                            AnnotationSelector is a string that follows the label selection expression
-                            https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#api
-                            It matches with the resource annotations.
-                          type: string
-                        group:
-                          description: |-
-                            Group is the API group to select resources from.
-                            Together with Version and Kind it is capable of unambiguously identifying and/or selecting resources.
-                            https://github.com/kubernetes/community/blob/master/contributors/design-proposals/api-machinery/api-group.md
-                          type: string
-                        kind:
-                          description: |-
-                            Kind of the API Group to select resources from.
-                            Together with Group and Version it is capable of unambiguously
-                            identifying and/or selecting resources.
-                            https://github.com/kubernetes/community/blob/master/contributors/design-proposals/api-machinery/api-group.md
-                          type: string
-                        labelSelector:
-                          description: |-
-                            LabelSelector is a string that follows the label selection expression
-                            https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#api
-                            It matches with the resource labels.
-                          type: string
-                        name:
-                          description: Name to match resources with.
-                          type: string
-                        namespace:
-                          description: Namespace to select resources from.
-                          type: string
-                        version:
-                          description: |-
-                            Version of the API Group to select resources from.
-                            Together with Group and Kind it is capable of unambiguously identifying and/or selecting resources.
-                            https://github.com/kubernetes/community/blob/master/contributors/design-proposals/api-machinery/api-group.md
-                          type: string
-                      type: object
-                  required:
-                  - patch
-                  type: object
+                  type: string
                 type: array
-              path:
-                description: |-
-                  Path to the directory containing the kustomization.yaml file, or the
-                  set of plain YAMLs a kustomization.yaml should be generated for.
-                  Defaults to 'None', which translates to the root path of the SourceRef.
-                type: string
-              postBuild:
-                description: |-
-                  PostBuild describes which actions to perform on the YAML manifest
-                  generated by building the kustomize overlay.
-                properties:
-                  substitute:
-                    additionalProperties:
-                      type: string
-                    description: |-
-                      Substitute holds a map of key/value pairs.
-                      The variables defined in your YAML manifests that match any of the keys
-                      defined in the map will be substituted with the set value.
-                      Includes support for bash string replacement functions
-                      e.g. ${var:=default}, ${var:position} and ${var/substring/replacement}.
-                    type: object
-                  substituteFrom:
-                    description: |-
-                      SubstituteFrom holds references to ConfigMaps and Secrets containing
-                      the variables and their values to be substituted in the YAML manifests.
-                      The ConfigMap and the Secret data keys represent the var names, and they
-                      must match the vars declared in the manifests for the substitution to
-                      happen.
-                    items:
-                      description: |-
-                        SubstituteReference contains a reference to a resource containing
-                        the variables name and value.
-                      properties:
-                        kind:
-                          description: Kind of the values referent, valid values are
-                            ('Secret', 'ConfigMap').
-                          enum:
-                          - Secret
-                          - ConfigMap
-                          type: string
-                        name:
-                          description: |-
-                            Name of the values referent. Should reside in the same namespace as the
-                            referring resource.
-                          maxLength: 253
-                          minLength: 1
-                          type: string
-                        optional:
-                          default: false
-                          description: |-
-                            Optional indicates whether the referenced resource must exist, or whether to
-                            tolerate its absence. If true and the referenced resource is absent, proceed
-                            as if the resource was present but empty, without any variables defined.
-                          type: boolean
-                      required:
-                      - kind
-                      - name
-                      type: object
-                    type: array
-                  substituteStrategy:
-                    description: |-
-                      SubstituteStrategy defines the strategy for substituting variables in the YAML manifests.
-                      Valid values are:
-
-                       - WithVariables (the default): require at least one variable to be defined,
-                         either through the inline map or through the resolved references to ConfigMaps
-                         and Secrets.
-                       - Always: perform the substitution even if no variables are defined.
-                    enum:
-                    - WithVariables
-                    - Always
-                    type: string
-                type: object
               prune:
                 description: Prune enables garbage collection.
                 type: boolean
               retryInterval:
                 description: |-
                   The interval at which to retry a previously failed reconciliation.
-                  When not specified, the controller uses the KustomizationSpec.Interval
+                  When not specified, the controller uses the CueExportSpec.Interval
                   value to retry failures.
                 pattern: ^([0-9]+(\.[0-9]+)?(ms|s|m|h))+$
+                type: string
+              root:
+                description: The module root of the CUE instance.
                 type: string
               serviceAccountName:
                 description: |-
                   The name of the Kubernetes service account to impersonate
-                  when reconciling this Kustomization.
+                  when reconciling this CueExport.
                 type: string
               sourceRef:
-                description: Reference of the source where the kustomization file
-                  is.
+                description: Reference of the source where the cue files are.
                 properties:
                   apiVersion:
                     description: API version of the referent.
@@ -605,16 +443,78 @@ spec:
                 type: object
               suspend:
                 description: |-
-                  This flag tells the controller to suspend subsequent kustomize executions,
+                  This flag tells the controller to suspend subsequent cue exports,
                   it does not apply to already started executions. Defaults to false.
                 type: boolean
-              targetNamespace:
-                description: |-
-                  TargetNamespace sets or overrides the namespace in the
-                  kustomization.yaml file.
-                maxLength: 63
-                minLength: 1
-                type: string
+              tags:
+                description: Tags that will be injected into the CUE instance.
+                items:
+                  description: Tag is a tag variable with a required name and optional
+                    value.
+                  properties:
+                    name:
+                      type: string
+                    value:
+                      type: string
+                    valueFrom:
+                      description: Source for the environment variable's value. Cannot
+                        be used if value is not empty.
+                      properties:
+                        configMapKeyRef:
+                          description: Selects a key of a ConfigMap.
+                          properties:
+                            key:
+                              description: |-
+                                The key to select from the ConfigMap's Data field.
+                                Keys in the BinaryData field are not currently propagated to container env vars.
+                              type: string
+                            name:
+                              default: ""
+                              description: |-
+                                Name of the referent.
+                                This field is effectively required, but due to backwards compatibility is
+                                allowed to be empty. Instances of this type with an empty value here are
+                                almost certainly wrong.
+                                More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                              type: string
+                            optional:
+                              description: Specify whether the ConfigMap or its key
+                                must be defined
+                              type: boolean
+                          required:
+                          - key
+                          type: object
+                          x-kubernetes-map-type: atomic
+                        secretKeyRef:
+                          description: Selects a key of a secret in the cue export's
+                            namespace.
+                          properties:
+                            key:
+                              description: The key of the secret to select from.  Must
+                                be a valid secret key.
+                              type: string
+                            name:
+                              default: ""
+                              description: |-
+                                Name of the referent.
+                                This field is effectively required, but due to backwards compatibility is
+                                allowed to be empty. Instances of this type with an empty value here are
+                                almost certainly wrong.
+                                More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                              type: string
+                            optional:
+                              description: Specify whether the Secret or its key must
+                                be defined
+                              type: boolean
+                          required:
+                          - key
+                          type: object
+                          x-kubernetes-map-type: atomic
+                      type: object
+                  required:
+                  - name
+                  type: object
+                type: array
               timeout:
                 description: |-
                   Timeout for validation, apply and health checking operations.
@@ -634,7 +534,7 @@ spec:
           status:
             default:
               observedGeneration: -1
-            description: KustomizationStatus defines the observed state of a kustomization.
+            description: CueExportStatus defines the observed state of a CueExport.
             properties:
               conditions:
                 items:

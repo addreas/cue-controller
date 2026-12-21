@@ -33,7 +33,7 @@ import (
 	"github.com/fluxcd/pkg/auth"
 	"github.com/fluxcd/pkg/auth/generic"
 
-	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
+	cuev1 "github.com/addreas/cue-controller/api/v1"
 )
 
 // newVaultK8sAuthFunc returns a function that exchanges a Kubernetes
@@ -194,7 +194,7 @@ func (d *Decryptor) issueVaultK8sToken(ctx context.Context, baseSpec *cryptov1.S
 	if d.tokenCache != nil {
 		tokenOpts = append(tokenOpts,
 			auth.WithCache(*d.tokenCache),
-			auth.WithCacheOperation(kustomizev1.MetricDecryptWithTransitEngine))
+			auth.WithCacheOperation(cuev1.MetricDecryptWithTransitEngine))
 	}
 	accessCredential, err := auth.NewAccessCredential(ctx, generic.Provider{}, tokenOpts...)
 	if err != nil {
@@ -228,7 +228,7 @@ func (d *Decryptor) loadVaultLoginPaths(ctx context.Context) (map[string]string,
 		return nil, fmt.Errorf("Vault ConfigMap '%s' is missing the '%s' key",
 			d.vaultConfigMap, vaultConfigKey)
 	}
-	var config kustomizev1.VaultConfig
+	var config cuev1.VaultConfig
 	if err := yaml.Unmarshal([]byte(data), &config); err != nil {
 		return nil, fmt.Errorf("failed to parse '%s' in Vault ConfigMap '%s': %w",
 			vaultConfigKey, d.vaultConfigMap, err)

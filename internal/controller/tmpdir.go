@@ -28,7 +28,7 @@ import (
 
 // TempDirPrefix is the name prefix of the temporary directories
 // the reconciler extracts source artifacts into.
-const TempDirPrefix = "kustomization-"
+const TempDirPrefix = "cue-export-"
 
 // ListStaleTempDirs returns the absolute paths of the directories in root
 // whose name starts with TempDirPrefix. It must be called before the

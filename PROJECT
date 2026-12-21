@@ -1,7 +1,7 @@
 domain: toolkit.fluxcd.io
-repo: github.com/fluxcd/kustomize-controller
+repo: github.com/addreas/cue-controller
 resources:
-- group: kustomize
-  kind: Kustomization
+- group: cue
+  kind: CueExport
   version: v1
 version: "2"

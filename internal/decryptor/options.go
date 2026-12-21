@@ -49,7 +49,7 @@ func WithSPIFFEBroker(client fluxbroker.Interface) Option {
 }
 
 // WithDefaultServiceAccount sets the default ServiceAccount name used
-// for decryption authentication when the Kustomization does not specify
+// for decryption authentication when the CueExport does not specify
 // one in .spec.decryption.serviceAccountName.
 func WithDefaultServiceAccount(name string) Option {
 	return func(o *Decryptor) {

@@ -31,7 +31,7 @@ const (
 	// emitted once per run to report that reconciliation finished or failed.
 	ActionReconcile Action = "Reconcile"
 
-	// ActionCheckDependencies verifies that every Kustomization referenced by
+	// ActionCheckDependencies verifies that every CueExport referenced by
 	// spec.dependsOn is ready before reconciliation proceeds.
 	ActionCheckDependencies Action = "CheckDependencies"
 
@@ -55,7 +55,7 @@ const (
 	// kstatus and any configured health check expressions.
 	ActionHealthCheck Action = "HealthCheck"
 
-	// ActionFinalize prunes managed resources when the Kustomization is
+	// ActionFinalize prunes managed resources when the CueExport is
 	// deleted, according to its deletion policy.
 	ActionFinalize Action = "Finalize"
 
